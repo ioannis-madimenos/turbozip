@@ -179,6 +179,18 @@ class TurboZipTests(unittest.TestCase):
                     tz.extract(self.zip, os.path.join(self.tmp, "own"))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "evil")))
 
+    def test_extract_selected(self):
+        for name in ("a/1.txt", "a/b/2.txt", "ab/3.txt", "4.txt"):
+            self.put(name, b"x")
+        tz.compress([self.src], self.zip)
+        out = os.path.join(self.tmp, "own")
+        tz.extract(self.zip, out, only=["src/a/", "src/4.txt"])
+        self.assertEqual(sorted(tree(os.path.join(out, "src"))),
+                         sorted([os.path.join("a", "1.txt"), "4.txt",
+                                 os.path.join("a", "b", "2.txt")]))
+        with self.assertRaises(tz.TurboZipError):
+            tz.extract(self.zip, os.path.join(self.tmp, "no"), only=["nope"])
+
     def test_damage_is_detected(self):
         self.put("a.txt", bytes(range(256)) * 300)
         tz.compress([self.src], self.zip)

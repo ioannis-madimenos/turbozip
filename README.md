@@ -1,15 +1,29 @@
 # TurboZip
 
-A fast, multi-core `.zip` compressor in a single Python file. It uses every CPU
+A fast, multi-core `.zip` compressor with a desktop app. It uses every CPU
 core, handles folders with tens of thousands of files, and creates standard
 `.zip` archives that Windows Explorer, macOS, 7-Zip and `unzip` can open.
 
-No packages to install: only Python 3.9 or newer.
+![Compressing files](docs/compress.png)
+![Browsing an archive](docs/browse.png)
 
 ## Use it
 
-**With a window (PyCharm):** open `turbozip.py` and press Run. Add a folder,
-choose a level and press *Compress*.
+**Desktop app:** install the one package it needs, then run `turbozip.py` (the Run
+button in PyCharm works too).
+
+```bash
+pip install -r requirements.txt
+python turbozip.py
+```
+
+- Drop files or folders on the window to compress them, or drop a `.zip` to open it.
+- Browse and search an archive, and extract all of it or only what you select.
+- Light and dark appearance, following the system unless you choose one.
+- Shortcuts: Ctrl+O open, Ctrl+N new, Ctrl+F search, Ctrl+Enter start.
+
+**Without installing anything:** `turbozip.py` works alone, with only the Python
+standard library (3.9 or newer). It then shows a simpler window.
 
 **From a terminal:**
 
@@ -69,3 +83,5 @@ programs running. Your numbers will differ.
 ```bash
 python -m unittest -v
 ```
+
+The app's tests are skipped when PySide6 is not installed.

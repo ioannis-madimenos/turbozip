@@ -2,7 +2,8 @@
 """TurboZip - a fast, multi-core .zip compressor in a single Python file.
 
 Run it with no arguments (for example with the Run button in PyCharm) to get a
-window, or use it from a terminal:
+window: the full app if turbozip_gui.py is next to this file and PySide6 is
+installed, otherwise a basic one. Or use it from a terminal:
 
     python turbozip.py compress  MyFolder                 -> MyFolder.zip
     python turbozip.py compress  A B notes.txt -o out.zip --level 9
@@ -26,7 +27,6 @@ import argparse
 import multiprocessing
 import os
 import re
-import shutil
 import signal
 import stat
 import struct
@@ -676,9 +676,25 @@ def unpack_entry(source, out, name, method, crc, csize, size):
         raise TurboZipError("checksum mismatch")
 
 
+def is_selected(name, only):
+    """True if the entry, or a folder that contains it, is in `only`."""
+    name = name.replace("\\", "/")
+    if name in only:
+        return True
+    cut = name.find("/")
+    while cut >= 0:
+        if name[:cut + 1] in only:
+            return True
+        cut = name.find("/", cut + 1)
+    return False
+
+
 def extract(archive, destination=None, workers=None, overwrite=False,
-            progress=None, cancel=None):
-    """Extract an archive, or only verify it when destination is None."""
+            progress=None, cancel=None, only=None):
+    """Extract an archive, or only verify it when destination is None.
+
+    `only` limits the job to some names; a name ending in "/" is a whole folder.
+    """
     began = time.perf_counter()
     archive = os.path.abspath(archive)
     workers = workers or cpu_count()
@@ -697,6 +713,11 @@ def extract(archive, destination=None, workers=None, overwrite=False,
             if not os.path.isdir(destination) or os.listdir(destination):
                 raise TurboZipError(f"Already exists and is not empty: {destination}")
         folders.add(destination)
+    if only is not None:
+        only = set(only)
+        infos = [i for i in infos if is_selected(i.filename, only)]
+        if not infos:
+            raise TurboZipError("None of the selected items are in the archive.")
     for info in infos:
         mode = info.external_attr >> 16
         if info.flag_bits & 1:
@@ -874,6 +895,7 @@ def command_line(arguments):
 # Window
 # --------------------------------------------------------------------------
 def run_window():
+    """Basic window, used when PySide6 or turbozip_gui.py is missing."""
     import queue
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -1029,6 +1051,13 @@ def ask_in_console():
 def main():
     if len(sys.argv) > 1:
         return command_line(sys.argv[1:])
+    try:
+        import turbozip_gui                   # the full app, if it can run here
+    except ImportError:
+        pass
+    else:
+        if turbozip_gui.can_run():
+            return turbozip_gui.run()
     try:
         run_window()
         return 0
