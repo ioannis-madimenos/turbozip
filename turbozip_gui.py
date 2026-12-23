@@ -9,17 +9,18 @@ import shutil
 import sys
 import threading
 import time
+from collections import deque
 
 from PySide6.QtCore import (QAbstractTableModel, QBuffer, QByteArray, QEasingCurve,
                             QItemSelectionModel, QModelIndex, QObject,
-                            QRectF, QSettings, QSize, Qt, QTimer, QUrl,
-                            QVariantAnimation, Signal)
+                            QRectF, QSettings, QSize, QStandardPaths, QStorageInfo,
+                            Qt, QTimer, QUrl, QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QImageReader, QKeySequence,
                            QPainter, QPainterPath, QPalette, QPen, QPixmap,
                            QShortcut)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup,
-                               QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
+                               QCheckBox, QDialog, QFrame, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton,
                                QScrollArea, QSizePolicy, QStackedWidget, QTableView,
@@ -91,6 +92,7 @@ QPlainTextEdit {{ background: {card}; border: 1px solid {line}; border-radius: 8
 QListWidget, QTableView {{ background: transparent; border: none; outline: none; }}
 QListWidget::item {{ border-radius: 8px; }}
 QListWidget::item:selected {{ background: {select}; }}
+#side::item {{ padding: 0 6px; }}
 QTableView {{ selection-background-color: {select}; selection-color: {ink}; }}
 QTableView::item {{ border: none; padding: 0 8px; }}
 QTableView::item:selected {{ background: {select}; color: {ink}; }}
@@ -112,6 +114,11 @@ ICONS = {
     "eye": '<path d="M2.500 12S6 5.500 12 5.500 21.500 12 21.500 12 18 18.500 12 18.500 2.500 12 2.500 12z"/><circle cx="12" cy="12" r="2.800"/>',
     "down": '<path d="M6 9.500l6 6 6-6"/>',
     "right": '<path d="M9.500 6l6 6-6 6"/>',
+    "up": '<path d="M12 19V5M6 11l6-6 6 6"/>',
+    "left": '<path d="M14.500 6l-6 6 6 6"/>',
+    "edit": '<path d="M4 20l1-4.500L16 4.500l3.500 3.500L8.500 19z"/>',
+    "home": '<path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4.500v-6h-5v6H5a1 1 0 0 1-1-1z"/>',
+    "drive": '<rect x="3" y="7" width="18" height="10" rx="2"/><path d="M16.500 12h.6M6.500 12h5"/>',
     "close": '<path d="M7 7l10 10M17 7L7 17"/>',
     "search": '<circle cx="11" cy="11" r="6"/><path d="M15.500 15.500L20 20"/>',
     "system": '<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="COLOR"/>',
@@ -466,8 +473,11 @@ class ArchiveModel(QAbstractTableModel):
         self.arrange()
         self.endResetModel()
 
+    def name_key(self, row):
+        return row.name.casefold()
+
     def arrange(self):
-        keys = (lambda r: r.name.casefold(), lambda r: r.size, lambda r: r.packed,
+        keys = (self.name_key, lambda r: r.size, lambda r: r.packed,
                 lambda r: r.date or ())
         self.rows.sort(key=keys[0])
         self.rows.sort(key=keys[self.column], reverse=self.order == Qt.DescendingOrder)
@@ -518,6 +528,647 @@ class ArchiveModel(QAbstractTableModel):
         if role == Qt.ToolTipRole and column == 0:
             return row.path
         return None
+
+
+def file_table(model, enter, up):
+    """The table for the contents of a folder or an archive."""
+    table = QTableView()
+    table.setModel(model)
+    table.setSelectionBehavior(QAbstractItemView.SelectRows)
+    table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+    table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+    table.setShowGrid(False)
+    table.setWordWrap(False)
+    table.setTextElideMode(Qt.ElideMiddle)
+    table.setTabKeyNavigation(False)
+    table.verticalHeader().hide()
+    table.verticalHeader().setDefaultSectionSize(34)
+    header = table.horizontalHeader()
+    header.setHighlightSections(False)
+    header.setSectionResizeMode(0, QHeaderView.Stretch)
+    for i, width in ((1, 105), (2, 105), (3, 160)):
+        header.setSectionResizeMode(i, QHeaderView.Fixed)
+        header.resizeSection(i, width)
+    header.setSortIndicator(0, Qt.AscendingOrder)
+    table.setSortingEnabled(True)
+    table.doubleClicked.connect(enter)
+    for keys, action in ((Qt.Key_Return, lambda: enter(table.currentIndex())),
+                         (Qt.Key_Enter, lambda: enter(table.currentIndex())),
+                         (Qt.Key_Backspace, up)):
+        shortcut = QShortcut(QKeySequence(keys), table)
+        shortcut.setContext(Qt.WidgetShortcut)
+        shortcut.activated.connect(action)
+    return table
+
+
+def clear_row(layout):
+    while layout.count():
+        old = layout.takeAt(0).widget()
+        if old:
+            old.hide()                        # deletion itself happens later
+            old.deleteLater()
+
+
+def fill_crumbs(layout, steps, go):
+    """Show the way to a folder; every step but the last can be clicked."""
+    clear_row(layout)
+    if len(steps) > 5:
+        steps = steps[:1] + [("...", steps[-4][1])] + steps[-3:]
+    for i, (name, target) in enumerate(steps):
+        if i:
+            layout.addWidget(label("/", "small"))
+        short = name if len(name) < 32 else name[:30] + "..."
+        step = button(short.replace("&", "&&"), lambda t=target: go(t), "crumb")
+        step.setAutoDefault(False)
+        step.setEnabled(i < len(steps) - 1)
+        layout.addWidget(step)
+    layout.addStretch()
+
+
+# --------------------------------------------------------------------------
+# Choosing files and folders
+# --------------------------------------------------------------------------
+def is_hidden(entry):
+    if entry.name.startswith("."):
+        return True
+    try:
+        return os.name == "nt" and bool(
+            entry.stat(follow_symlinks=False).st_file_attributes & 2)
+    except OSError:
+        return False
+
+
+def disk_row(entry):
+    """A table row for something on the disk."""
+    folder, size, date = False, 0, None
+    try:
+        folder = entry.is_dir()
+        info = entry.stat()
+        size = 0 if folder else info.st_size
+        date = tuple(time.localtime(info.st_mtime)[:5])
+    except (OSError, ValueError, OverflowError):
+        pass                                  # such as a broken link
+    return Row(entry.name, entry.path, folder, size, 0, date)
+
+
+def fits(row, kind):
+    return (row.folder or kind == "items"
+            or kind == "archive" and row.name.lower().endswith(".zip"))
+
+
+def search_folder(task, top, words, kind, hidden, limit=1000, seconds=8):
+    """Find names below a folder, nearest first. Returns (rows, whether all)."""
+    rows, waiting, end = [], deque([top]), time.monotonic() + seconds
+    while waiting:
+        try:
+            with os.scandir(waiting.popleft()) as listing:
+                for entry in listing:
+                    tz.check_cancel(task.cancel)
+                    if not hidden and is_hidden(entry):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        waiting.append(entry.path)
+                    name = entry.name.casefold()
+                    if all(w in name for w in words):
+                        row = disk_row(entry)
+                        if fits(row, kind):
+                            rows.append(row)
+                    if len(rows) >= limit or time.monotonic() > end:
+                        return rows, False
+        except OSError:
+            continue                          # not allowed to look there
+    return rows, True
+
+
+def find_places(recent):
+    """Return [(heading, [(name, path, icon, hint)])] for the side list."""
+    named, seen = [], set()
+    home = os.path.expanduser("~")
+    where = QStandardPaths.StandardLocation
+    for name, path in [("Home", home)] + [
+            (name, QStandardPaths.writableLocation(place)) for name, place in (
+                ("Desktop", where.DesktopLocation), ("Documents", where.DocumentsLocation),
+                ("Downloads", where.DownloadLocation), ("Pictures", where.PicturesLocation),
+                ("Music", where.MusicLocation), ("Videos", where.MoviesLocation))]:
+        path = os.path.normpath(path) if path else ""
+        if path and path not in seen and os.path.isdir(path):
+            seen.add(path)
+            named.append((name, path, "home" if name == "Home" else "folder", path))
+    drives = []
+    for drive in QStorageInfo.mountedVolumes():
+        path = os.path.normpath(drive.rootPath())
+        if path == "/":
+            name = "This computer"
+        elif os.name == "nt" or path.startswith(("/media/", "/run/media/", "/mnt/",
+                                                 "/Volumes/")):
+            name = drive.displayName()
+            if os.name == "nt" and path not in name:
+                name = f"{name} ({path[:2]})"
+        else:
+            continue                          # belongs to the system
+        if drive.isReady() and path not in seen:
+            seen.add(path)
+            drives.append((name, path, "drive", f"{path}\n{tz.human(drive.bytesAvailable())}"
+                           f" free of {tz.human(drive.bytesTotal())}"))
+    latest = [(os.path.basename(p), p, "folder", p) for p in recent
+              if p not in seen and os.path.isdir(p)]
+    return [("Places", named), ("Recent", latest[:5]), ("Drives", drives)]
+
+
+class DiskModel(ArchiveModel):
+    """Files on the disk, in the same table as the contents of an archive."""
+    base = ""
+
+    def name_key(self, row):                  # photo 2 comes before photo 10
+        return [int(part) if part.isdecimal() else part
+                for part in re.split(r"(\d+)", row.name.casefold())]
+
+    def data(self, index, role=Qt.DisplayRole):
+        row = self.rows[index.row()]
+        if role == Qt.DisplayRole and index.column() == 0 and self.flat:
+            return os.path.relpath(row.path, self.base)
+        if role == Qt.DisplayRole and index.column() == 1 and row.folder:
+            return ""
+        if role == Qt.DecorationRole and index.column() == 0 and not row.folder \
+                and row.name.lower().endswith(".zip"):
+            return self.archive_icon
+        return super().data(index, role)
+
+
+class Picker(QDialog):
+    """Chooses files and folders together, one archive, or one folder.
+
+    kind is "items", "archive" or "folder"; verb is the word on the main button.
+    """
+
+    def __init__(self, window, kind, title, verb, start):
+        super().__init__(window)
+        self.kind, self.verb, self.settings = kind, verb, window.settings
+        self.chosen, self.here, self.rows, self.others = [], "", [], 0
+        self.problem = ""
+        self.back, self.forward = [], []
+        self.loading = self.searching = self.finding = None
+        self.setWindowTitle(title)
+        space = self.screen().availableGeometry()
+        self.setMinimumSize(700, 440)
+        size = self.settings.value("picker_size")
+        size = size if isinstance(size, QSize) else QSize(900, 600)
+        self.resize(min(size.width(), space.width()),
+                    min(size.height(), space.height() - 40))
+        page = QVBoxLayout(self)
+        page.setContentsMargins(16, 14, 16, 16)
+        page.setSpacing(12)
+
+        top = QHBoxLayout()
+        top.setSpacing(4)
+        self.back_button = self.tool("left", "Back (Alt+Left)", self.go_back)
+        self.forward_button = self.tool("right", "Forward (Alt+Right)", self.go_forward)
+        self.up_button = self.tool("up", "Up one folder (Backspace)", self.up)
+        for made in (self.back_button, self.forward_button, self.up_button):
+            top.addWidget(made)
+        self.place = QStackedWidget()
+        self.place.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        crumbs = QWidget()
+        self.crumbs = QHBoxLayout(crumbs)
+        self.crumbs.setContentsMargins(4, 0, 0, 0)
+        self.crumbs.setSpacing(0)
+        self.typed = QLineEdit()
+        self.typed.setAccessibleName("Path")
+        self.typed.setPlaceholderText("Type or paste a path, then press Enter")
+        self.typed.returnPressed.connect(self.go_typed)
+        self.place.addWidget(crumbs)
+        self.place.addWidget(self.typed)
+        top.addWidget(self.place, 1)
+        top.addWidget(self.tool("edit", "Type a path (Ctrl+L)", self.type_path))
+        top.addSpacing(4)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search here and below")
+        self.search.setAccessibleName("Search this folder and the folders in it")
+        self.search.setClearButtonEnabled(True)
+        self.search.setFixedWidth(220)
+        self.search.addAction(icon("search"), QLineEdit.LeadingPosition)
+        self.wait = QTimer(self, singleShot=True, interval=200)
+        self.wait.timeout.connect(self.show_rows)
+        self.search.textChanged.connect(lambda _: self.wait.start())
+        self.search.returnPressed.connect(self.first_result)
+        top.addWidget(self.search)
+        page.addLayout(top)
+
+        middle = QHBoxLayout()
+        middle.setSpacing(12)
+        self.side = QListWidget()
+        self.side.setObjectName("side")
+        self.side.setFixedWidth(180)
+        self.side.setIconSize(QSize(18, 18))
+        self.side.setTextElideMode(Qt.ElideMiddle)
+        self.side.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.side.setAccessibleName("Places")
+        self.side.itemClicked.connect(self.go_side)
+        self.side.itemActivated.connect(self.go_side)
+        middle.addWidget(self.side)
+        frame = card()
+        inside = QVBoxLayout(frame)
+        inside.setContentsMargins(8, 4, 8, 8)
+        self.model = DiskModel()
+        self.model.folder_icon = icon("folder", theme["link"])
+        self.model.file_icon = icon("file")
+        self.model.archive_icon = icon("archive", theme["link"])
+        self.table = file_table(self.model, self.enter, self.up)
+        self.table.setAccessibleName("Files and folders")
+        self.table.setColumnHidden(2, True)
+        self.table.setColumnWidth(1, 90)
+        self.table.setColumnWidth(3, 150)
+        if kind != "items":
+            self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        if kind == "folder":
+            self.table.setColumnHidden(1, True)
+        self.table.selectionModel().selectionChanged.connect(lambda *_: self.refresh())
+        self.nothing = label("", "soft", True)
+        self.nothing.setAlignment(Qt.AlignCenter)
+        self.content = QStackedWidget()
+        self.content.addWidget(self.table)
+        self.content.addWidget(self.nothing)
+        inside.addWidget(self.content)
+        middle.addWidget(frame, 1)
+        page.addLayout(middle, 1)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.hidden = Switch("Hidden files")
+        self.hidden.setToolTip("Show hidden files and folders (Ctrl+H)")
+        self.hidden.setChecked(self.settings.value("show_hidden", "false")
+                               in ("true", True))
+        self.hidden.toggled.connect(lambda _: self.reload())
+        bottom.addWidget(self.hidden)
+        self.note = PathLabel()
+        bottom.addSpacing(8)
+        bottom.addWidget(self.note, 1)
+        if kind == "items":
+            self.every = button("Select all", self.select_all, "", "Ctrl+A")
+            bottom.addWidget(self.every)
+        if kind == "folder":
+            bottom.addWidget(button("New folder", self.make_folder, "", "Ctrl+Shift+N"))
+        bottom.addWidget(button("Cancel", lambda: self.done(0)))
+        self.go = button(verb, self.finish, "primary", "Ctrl+Return")
+        self.go.setMinimumWidth(150)
+        bottom.addWidget(self.go)
+        page.addLayout(bottom)
+        for made in self.findChildren(QPushButton):
+            made.setAutoDefault(False)        # Enter belongs to the list and the fields
+
+        for keys, action in (("Alt+Left", self.go_back), ("Alt+Right", self.go_forward),
+                             ("Alt+Up", self.up), ("Ctrl+L", self.type_path),
+                             ("Ctrl+F", self.search.setFocus), ("F5", self.reload),
+                             ("Ctrl+H", self.hidden.toggle),
+                             ("Ctrl+Return", self.finish), ("Ctrl+Enter", self.finish),
+                             ("Ctrl+Shift+N", self.make_folder)):
+            QShortcut(QKeySequence(keys), self).activated.connect(action)
+        self.show_places()
+        while start and not os.path.isdir(start) and os.path.dirname(start) != start:
+            start = os.path.dirname(start)    # it may have been removed since
+        self.go_to(start or os.path.expanduser("~"))
+        self.table.setFocus()
+
+    @staticmethod
+    def ask(window, kind, title, verb, start=""):
+        """Show the window and return the chosen paths, [] when cancelled."""
+        picker = Picker(window, kind, title, verb,
+                        start or str(window.settings.value("folder") or ""))
+        chosen = picker.chosen if picker.exec() else []
+        picker.deleteLater()
+        return chosen
+
+    def tool(self, picture, tip, action):
+        made = QToolButton()
+        made.setIcon(icon(picture))
+        made.setIconSize(QSize(20, 20))
+        made.setToolTip(tip)
+        made.setAccessibleName(tip.partition(" (")[0])
+        made.setFocusPolicy(Qt.TabFocus)
+        made.clicked.connect(lambda: action())
+        return made
+
+    # The side list
+    def show_places(self):
+        saved = self.settings.value("folders") or []
+        saved = [saved] if isinstance(saved, str) else list(saved)
+        task = self.finding = Task(lambda _: find_places(saved))
+
+        def finish(groups):
+            if self.finding is not task:
+                return
+            self.finding = None
+            for heading, places in groups:
+                if places:
+                    item = QListWidgetItem(heading, self.side)
+                    item.setFlags(Qt.NoItemFlags)
+                    item.setForeground(QColor(theme["soft"]))
+                    item.setSizeHint(QSize(0, 30))
+                for name, path, picture, hint in places:
+                    item = QListWidgetItem(icon(picture, theme["link"]), name, self.side)
+                    item.setData(Qt.UserRole, path)
+                    item.setToolTip(hint)
+                    item.setSizeHint(QSize(0, 34))
+            self.mark_place()
+
+        task.done.connect(finish)
+        task.start()
+
+    def go_side(self, item):
+        if item.data(Qt.UserRole):
+            self.go_to(item.data(Qt.UserRole))
+
+    def mark_place(self):
+        self.side.clearSelection()
+        for i in range(self.side.count()):
+            if self.side.item(i).data(Qt.UserRole) == self.here:
+                self.side.item(i).setSelected(True)
+
+    # Moving around
+    def go_to(self, path, select=(), history=None):
+        """Open a folder. The window keeps working if that takes long."""
+        path, hidden, kind = os.path.abspath(path), self.hidden.isChecked(), self.kind
+        self.stop_search()
+
+        def look(_):
+            rows, others = [], 0
+            with os.scandir(path) as listing:
+                for entry in listing:
+                    if hidden or not is_hidden(entry):
+                        row = disk_row(entry)
+                        if fits(row, kind):
+                            rows.append(row)
+                        else:
+                            others += 1
+            return rows, others
+
+        task = self.loading = Task(look)
+        self.note.show_path("Opening...")
+
+        def arrive(rows, others, problem=""):
+            if self.loading is not task:      # another folder was asked for since
+                return
+            self.loading = None
+            if history is None and self.here and self.here != path:
+                self.back.append(self.here)
+                self.forward.clear()
+            elif history is not None:
+                history()
+            self.here, self.rows, self.others, self.problem = path, rows, others, problem
+            self.place.setCurrentIndex(0)
+            self.search.blockSignals(True)
+            self.search.clear()
+            self.search.blockSignals(False)
+            self.wait.stop()
+            home, steps = os.path.expanduser("~"), []
+            step = path
+            while step != home and os.path.dirname(step) != step:
+                steps.append((os.path.basename(step), step))
+                step = os.path.dirname(step)
+            steps.append(("Home" if step == home else
+                          "This computer" if step == "/" else step, step))
+            fill_crumbs(self.crumbs, steps[::-1], self.go_to)
+            self.back_button.setEnabled(bool(self.back))
+            self.forward_button.setEnabled(bool(self.forward))
+            self.up_button.setEnabled(os.path.dirname(path) != path)
+            self.mark_place()
+            self.show_rows(select)
+
+        def fail(message):
+            error = task.error
+            arrive([], 0, "You do not have permission to open this folder."
+                   if isinstance(error, PermissionError) else
+                   "This folder no longer exists." if isinstance(error, FileNotFoundError)
+                   else f"This folder cannot be opened: "
+                        f"{getattr(error, 'strerror', None) or message}")
+
+        task.done.connect(lambda found: arrive(*found))
+        task.failed.connect(fail)
+        task.start()
+
+    def go_back(self):
+        if self.back:
+            def moved():
+                self.forward.append(self.here)
+                self.back.pop()
+            self.go_to(self.back[-1], [self.here], moved)
+
+    def go_forward(self):
+        if self.forward:
+            def moved():
+                self.back.append(self.here)
+                self.forward.pop()
+            self.go_to(self.forward[-1], (), moved)
+
+    def up(self):
+        if self.here and os.path.dirname(self.here) != self.here:
+            self.go_to(os.path.dirname(self.here), [self.here])
+
+    def reload(self):
+        if self.here:
+            self.go_to(self.here, [r.path for r in self.selected()])
+
+    def type_path(self):
+        self.typed.setText(self.here)
+        self.place.setCurrentIndex(1)
+        self.typed.setFocus()
+        self.typed.selectAll()
+
+    def go_typed(self):
+        path = os.path.expanduser(self.typed.text().strip().strip('"'))
+        path = os.path.normpath(os.path.join(self.here, path))
+        if os.path.isdir(path):
+            self.go_to(path)
+            self.table.setFocus()
+        elif os.path.isfile(path) and self.kind != "folder":
+            self.accept_paths([path])
+        else:
+            self.note.show_path("Nothing was found at that path.")
+
+    def enter(self, index):
+        if not index.isValid():
+            return
+        row = self.model.rows[index.row()]
+        if row.folder:
+            self.go_to(row.path)
+        else:
+            self.accept_paths([row.path])
+
+    # Listing and searching
+    def stop_search(self):
+        if self.searching:
+            self.searching.cancel.set()
+            self.searching = None
+
+    def show_rows(self, select=()):
+        """Show this folder, or what matches: first from here, then from below."""
+        self.stop_search()
+        words = self.search.text().casefold().split()
+        rows = [r for r in self.rows if all(w in r.name.casefold() for w in words)]
+        if words and not self.problem:
+            top, kind, hidden = self.here, self.kind, self.hidden.isChecked()
+            task = self.searching = Task(
+                lambda task: search_folder(task, top, words, kind, hidden))
+
+            def finish(found):
+                if self.searching is task:
+                    self.searching = None
+                    kept = [r.path for r in self.selected()]
+                    self.fill(found[0], True, kept, bool(kept))
+                    if not found[1]:
+                        self.note.show_path(f"Showing the first {len(found[0]):,} matches. "
+                                            "Type more to narrow it down.")
+
+            task.done.connect(finish)
+            task.start()
+        self.fill(rows, bool(words), select)
+
+    def fill(self, rows, flat, select=(), stay=False):
+        place = self.table.verticalScrollBar().value()
+        self.model.base = self.here
+        self.model.show_rows(rows, flat)
+        select, model = set(select), self.table.selectionModel()
+        first = None
+        if select:
+            for i, row in enumerate(self.model.rows):
+                if row.path in select:
+                    index = self.model.index(i, 0)
+                    first = first or index
+                    model.select(index, QItemSelectionModel.Select
+                                 | QItemSelectionModel.Rows)
+        if first:
+            model.setCurrentIndex(first, QItemSelectionModel.NoUpdate)
+            self.table.scrollTo(first)
+        else:
+            self.table.scrollToTop()
+        if stay:
+            self.table.verticalScrollBar().setValue(place)
+        self.nothing.setText(
+            self.problem or ("Searching..." if self.searching else "Nothing matches.")
+            if self.problem or flat else
+            "There are no folders in here." if self.kind == "folder" else
+            "There are no folders or .zip files in here." if self.kind == "archive" else
+            "This folder is empty.")
+        self.content.setCurrentIndex(0 if rows else 1)
+        self.refresh()
+
+    def first_result(self):
+        if self.wait.isActive():              # Enter came before the pause ended
+            self.wait.stop()
+            self.show_rows()
+        self.table.setFocus()
+        if self.model.rows and not self.selected():
+            self.table.selectRow(0)
+
+    def select_all(self):
+        self.table.selectAll()
+        self.table.setFocus()
+
+    def selected(self):
+        return [self.model.rows[i.row()] for i in
+                self.table.selectionModel().selectedRows()]
+
+    def target(self):
+        """The folder that would be chosen in "folder" mode."""
+        picked = self.selected()
+        return picked[0].path if picked else self.here
+
+    def refresh(self):
+        picked = self.selected()
+        rows = picked or self.model.rows
+        folders = sum(r.folder for r in rows)
+        files = len(rows) - folders + (0 if picked else
+                                       self.others if self.kind == "folder" else 0)
+        parts = ([plural(folders, "folder")] if folders else []) + (
+            [plural(files, "file")] if files else [])
+        text = " and ".join(parts)
+        size = sum(r.size for r in picked)
+        if picked:
+            text += (f" selected, {tz.human(size)}" if size and not folders
+                     else " selected")
+        elif self.searching:
+            text = "Searching the folders below..."
+        ready = not self.problem
+        if self.kind == "items":
+            self.go.setText(f"{self.verb} {plural(len(picked), 'item')}" if picked
+                            else self.verb if self.model.flat
+                            else f"{self.verb} this folder")
+            self.go.setEnabled(ready and bool(picked or not self.model.flat))
+            self.every.setEnabled(bool(self.model.rows))
+        elif self.kind == "archive":
+            ready = len(picked) == 1
+            if ready:
+                self.go.setText("Open folder" if picked[0].folder else self.verb)
+            self.go.setEnabled(ready)
+        else:
+            target = self.target()
+            if ready and not os.access(target, os.W_OK):
+                ready, text = False, "You do not have permission to save there."
+            name = os.path.basename(target) or target
+            name = name if len(name) < 24 else name[:21] + "..."
+            self.go.setText(f"{self.verb} \u201c{name}\u201d".replace("&", "&&"))
+            self.go.setEnabled(ready)
+        self.note.show_path(text)
+
+    def make_folder(self):
+        if self.kind != "folder" or self.problem:
+            return
+        name, sure = QInputDialog.getText(self, "New folder", "Name of the new folder:")
+        name = name.strip()
+        if not sure or not name:
+            return
+        path = os.path.join(self.here, name)
+        try:
+            if os.path.basename(path) != name or name in (".", ".."):
+                raise OSError(0, "that name cannot be used")
+            os.mkdir(path)
+        except OSError as error:
+            self.note.show_path(f"The folder was not created: "
+                                f"{error.strerror or error}.")
+            return
+        self.go_to(path)
+
+    # Leaving
+    def finish(self):
+        if not self.go.isEnabled() or self.loading:
+            return
+        picked = self.selected()
+        if self.kind == "archive" and picked[0].folder:
+            self.go_to(picked[0].path)
+        elif self.kind == "folder":
+            self.accept_paths([self.target()])
+        else:
+            self.accept_paths([r.path for r in picked] or [self.here])
+
+    def accept_paths(self, paths):
+        self.chosen = paths
+        saved = self.settings.value("folders") or []
+        saved = [saved] if isinstance(saved, str) else list(saved)
+        folder = paths[0] if self.kind == "folder" else self.here
+        self.settings.setValue("folder", self.here)
+        self.settings.setValue("folders", [folder] + [p for p in saved if p != folder][:9])
+        self.accept()
+
+    def reject(self):                         # Escape first leaves a field
+        if self.place.currentIndex():
+            self.place.setCurrentIndex(0)
+            self.table.setFocus()
+        elif self.search.text():
+            self.search.clear()
+        else:
+            super().reject()
+
+    def closeEvent(self, event):              # the window's own close button
+        self.done(0)
+        event.accept()
+
+    def done(self, result):
+        self.stop_search()
+        self.loading = self.finding = None    # late answers are ignored
+        self.wait.stop()
+        self.settings.setValue("picker_size", self.size())
+        self.settings.setValue("show_hidden", self.hidden.isChecked())
+        super().done(result)
 
 
 # --------------------------------------------------------------------------
@@ -636,7 +1287,7 @@ class CompressPage(QWidget):
         self.empty = EmptyState(
             "folder", "Drop files or folders here",
             "They will be packed together into one .zip.",
-            [button("Add folder", self.pick_folder), button("Add files", self.pick_files)])
+            [button("Choose files and folders", self.pick, "primary", "Ctrl+O")])
         self.stack.addWidget(self.empty)
         filled = QWidget()
         inside = QVBoxLayout(filled)
@@ -646,10 +1297,8 @@ class CompressPage(QWidget):
         self.total = label("", "heading", True)
         top.addWidget(self.total, 1)
         self.clear_button = button("Clear", self.clear)
-        self.edit_buttons = [button("Add folder", self.pick_folder),
-                             button("Add files", self.pick_files), self.clear_button]
-        for made in self.edit_buttons:
-            top.addWidget(made)
+        top.addWidget(button("Add more", self.pick, "", "Ctrl+O"))
+        top.addWidget(self.clear_button)
         inside.addLayout(top)
         self.tip, self.keep = Tip(), set()
         inside.addWidget(self.tip)
@@ -993,16 +1642,12 @@ class CompressPage(QWidget):
         return os.path.basename(free_name(os.path.join(self.folder, base or "Archive"),
                                           ".zip"))
 
-    def pick_folder(self):
-        self.add(filter(None, [QFileDialog.getExistingDirectory(
-            self, "Add a folder", self.folder)]))
-
-    def pick_files(self):
-        self.add(QFileDialog.getOpenFileNames(self, "Add files", self.folder)[0])
+    def pick(self):
+        self.add(Picker.ask(self.window_, "items", "Add files and folders", "Add"))
 
     def pick_output(self):
-        folder = QFileDialog.getExistingDirectory(self, "Save the archive in", self.folder)
-        if folder:
+        for folder in Picker.ask(self.window_, "folder", "Save the archive in",
+                                 "Save in", self.folder):
             self.folder = folder
             self.refresh()
 
@@ -1158,34 +1803,9 @@ class ArchivePage(QWidget):
         inside.addLayout(self.crumbs)
 
         self.model = ArchiveModel()
-        self.table = QTableView()
-        self.table.setModel(self.model)
+        self.table = file_table(self.model, self.enter, self.up)
         self.table.setAccessibleName("Archive contents")
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
-        self.table.setShowGrid(False)
-        self.table.setWordWrap(False)
-        self.table.setTextElideMode(Qt.ElideMiddle)
-        self.table.setTabKeyNavigation(False)
-        self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(34)
-        header = self.table.horizontalHeader()
-        header.setHighlightSections(False)
-        header.setSectionResizeMode(0, QHeaderView.Stretch)
-        for i, width in ((1, 105), (2, 105), (3, 160)):
-            header.setSectionResizeMode(i, QHeaderView.Fixed)
-            header.resizeSection(i, width)
-        header.setSortIndicator(0, Qt.AscendingOrder)
-        self.table.setSortingEnabled(True)
-        self.table.doubleClicked.connect(self.enter)
         self.table.selectionModel().selectionChanged.connect(lambda *_: self.refresh())
-        for keys, action in ((Qt.Key_Return, lambda: self.enter(self.table.currentIndex())),
-                             (Qt.Key_Enter, lambda: self.enter(self.table.currentIndex())),
-                             (Qt.Key_Backspace, self.up)):
-            shortcut = QShortcut(QKeySequence(keys), self.table)
-            shortcut.setContext(Qt.WidgetShortcut)
-            shortcut.activated.connect(action)
         self.nothing = label("", "soft")
         self.nothing.setAlignment(Qt.AlignCenter)
         self.content = QStackedWidget()
@@ -1227,13 +1847,9 @@ class ArchivePage(QWidget):
         self.table.viewport().update()
 
     def pick(self):
-        path = QFileDialog.getOpenFileName(self, "Open an archive", self.start_folder(),
-                                           "Zip archives (*.zip);;All files (*)")[0]
-        if path:
+        for path in Picker.ask(self.window_, "archive", "Open an archive", "Open archive",
+                               os.path.dirname(self.listing.path) if self.listing else ""):
             self.window_.open_archive(path)
-
-    def start_folder(self):
-        return os.path.dirname(self.listing.path) if self.listing else os.path.expanduser("~")
 
     def load(self, path):
         path = os.path.abspath(path)
@@ -1305,32 +1921,19 @@ class ArchivePage(QWidget):
         self.nothing.setText("No files match your search." if words
                              else "This folder is empty.")
         self.content.setCurrentIndex(0 if rows else 1)
-        while self.crumbs.count():
-            old = self.crumbs.takeAt(0).widget()
-            if old:
-                old.hide()                    # deletion itself happens later
-                old.deleteLater()
         if words:
+            clear_row(self.crumbs)
             text = label(plural(len(rows), "match").replace("matchs", "matches"), "small")
             text.setMinimumHeight(28)
             self.crumbs.addWidget(text)
+            self.crumbs.addStretch()
         else:
             path = ""
             steps = [("All files", "")]
             for part in self.here.rstrip("/").split("/") if self.here else ():
                 path += part + "/"
                 steps.append((part, path))
-            if len(steps) > 5:
-                steps = steps[:1] + [("...", steps[-4][1])] + steps[-3:]
-            for i, (name, target) in enumerate(steps):
-                if i:
-                    self.crumbs.addWidget(label("/", "small"))
-                short = name if len(name) < 32 else name[:30] + "..."
-                step = button(short.replace("&", "&&"), lambda t=target: self.go_to(t),
-                              "crumb")
-                step.setEnabled(i < len(steps) - 1)
-                self.crumbs.addWidget(step)
-        self.crumbs.addStretch()
+            fill_crumbs(self.crumbs, steps, self.go_to)
         self.refresh()
 
     def selected(self):
@@ -1420,9 +2023,8 @@ class ArchivePage(QWidget):
         self.refresh()
 
     def pick_destination(self):
-        folder = QFileDialog.getExistingDirectory(self, "Extract into",
-                                                  self.start_folder())
-        if folder:
+        for folder in Picker.ask(self.window_, "folder", "Extract into", "Extract in",
+                                 self.parent_folder):
             self.aim(folder)
 
     def start(self):
@@ -1793,7 +2395,7 @@ class Window(QWidget):
         size = self.settings.value("geometry")
         if size:
             self.restoreGeometry(size)
-        for keys, action in (("Ctrl+O", self.archive.pick),
+        for keys, action in (("Ctrl+O", lambda: self.pages.currentWidget().pick()),
                              ("Ctrl+N", lambda: self.tabs.choose(0)),
                              ("Ctrl+F", self.find), ("Ctrl+V", self.paste),
                              ("Ctrl+Return", lambda: self.pages.currentWidget().start()),

@@ -54,7 +54,7 @@ if "ng" not in standard_zlib.ZLIB_RUNTIME_VERSION:
     except ImportError:
         pass
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 STORED, DEFLATED = 0, 8
 CHUNK = 1 << 20               # piece size for large files

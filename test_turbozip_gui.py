@@ -193,8 +193,7 @@ class AppTests(unittest.TestCase):
         self.window.open_archive(path)
         archive = self.window.archive
         self.until(lambda: archive.listing)
-        with mock.patch.object(gui.QFileDialog, "getExistingDirectory",
-                               return_value=out):
+        with mock.patch.object(gui.Picker, "ask", return_value=[out]):
             archive.pick_destination()
         self.assertEqual(archive.destination, os.path.join(out, "My files"))
         archive.wrap.setChecked(False)
@@ -210,6 +209,131 @@ class AppTests(unittest.TestCase):
         page.clear()
         page.add([os.path.join(self.src, "a.txt")])
         self.assertFalse(page.inside.isVisible())
+
+    def picker(self, kind, start=None):
+        made = gui.Picker(self.window, kind, "Title", "Add", start or self.src)
+        self.addCleanup(made.done, 0)
+        made.show()
+        self.until(lambda: made.here and not made.loading)
+        return made
+
+    def names(self, picker):
+        return [r.name for r in picker.model.rows]
+
+    def test_picker_takes_files_and_folders_together(self):
+        page = self.picker("items")
+        self.assertEqual(self.names(page), ["sub", "a.txt"])
+        self.assertEqual(page.go.text(), "Add this folder")
+        page.select_all()
+        self.assertEqual(page.go.text(), "Add 2 items")
+        self.assertIn("1 folder and 1 file selected", page.note.full)
+        page.go.click()
+        self.assertEqual(sorted(page.chosen), [os.path.join(self.src, "a.txt"),
+                                               os.path.join(self.src, "sub")])
+        self.assertEqual(self.window.settings.value("folder"), self.src)
+        page = self.picker("items")
+        page.go.click()
+        self.assertEqual(page.chosen, [self.src])
+
+    def test_choosing_from_the_page(self):
+        self.window.settings.setValue("folder", self.src)
+
+        def choose():
+            page = self.app.activeModalWidget()
+            if not page or not page.here or page.loading:
+                gui.QTimer.singleShot(20, choose)
+                return
+            page.select_all()
+            page.go.click()
+
+        gui.QTimer.singleShot(0, choose)
+        self.window.compress.pick()
+        self.assertEqual(len(self.window.compress.rows()), 2)
+
+        def cancel():
+            page = self.app.activeModalWidget()
+            page.close() if page else gui.QTimer.singleShot(20, cancel)
+
+        gui.QTimer.singleShot(0, cancel)
+        self.window.compress.pick()
+        self.assertEqual(len(self.window.compress.rows()), 2)
+
+    def test_picker_moves_around(self):
+        page = self.picker("items")
+        sub = os.path.join(self.src, "sub")
+
+        def arrive(path):
+            self.until(lambda: page.here == path and not page.loading)
+        page.enter(page.model.index(0, 0))
+        arrive(sub)
+        page.up()
+        arrive(self.src)
+        self.assertEqual([r.name for r in page.selected()], ["sub"])
+        page.go_back()
+        arrive(sub)
+        page.go_back()
+        arrive(self.src)
+        self.assertFalse(page.back)
+        page.go_forward()
+        arrive(sub)
+        page.type_path()
+        page.typed.setText("..")
+        page.go_typed()
+        arrive(self.src)
+        page.type_path()
+        page.typed.setText("missing")
+        page.go_typed()
+        self.assertIn("Nothing was found", page.note.full)
+        page.reject()                         # Escape: leaves the field, not the window
+        self.assertTrue(page.isVisible())
+        page.go_to(os.path.join(self.src, "missing"))
+        self.until(lambda: page.problem)
+        self.assertIn("no longer exists", page.nothing.text())
+        self.assertFalse(page.go.isEnabled())
+
+    def test_picker_searches_below_and_hides_hidden_files(self):
+        for name in (".secret.txt", "photo 10.jpg", "photo 2.jpg"):
+            with open(os.path.join(self.src, name), "w") as f:
+                f.write("x")
+        page = self.picker("items")
+        self.assertEqual(self.names(page), ["sub", "a.txt", "photo 2.jpg", "photo 10.jpg"])
+        page.search.setText("txt")
+        self.until(lambda: len(page.model.rows) == 3)
+        self.assertEqual(page.model.data(page.model.index(2, 0)),
+                         os.path.join("sub", "deep", "c & d.txt"))
+        self.assertFalse(page.go.isEnabled())    # nothing chosen among the results
+        page.first_result()
+        self.assertEqual(page.go.text(), "Add 1 item")
+        page.hidden.toggle()
+        self.until(lambda: ".secret.txt" in self.names(page))
+        rows, every = gui.search_folder(gui.Task(None), self.src, ["txt"], "items",
+                                        False, limit=2)
+        self.assertEqual((len(rows), every), (2, False))
+
+    def test_picker_for_archives_and_for_a_destination(self):
+        path = self.compressed()
+        page = self.picker("archive", self.tmp)
+        self.assertEqual(self.names(page), ["My files", "My files.zip"])
+        self.assertFalse(page.go.isEnabled())
+        page.enter(page.model.index(1, 0))
+        self.assertEqual(page.chosen, [path])
+
+        page = self.picker("folder", self.tmp)
+        self.assertEqual(self.names(page), ["My files"])
+        with mock.patch.object(gui.QInputDialog, "getText", return_value=("New", True)):
+            page.make_folder()
+        new = os.path.join(self.tmp, "New")
+        self.until(lambda: page.here == new)
+        page.go.click()
+        self.assertEqual(page.chosen, [new])
+        with mock.patch.object(gui.os, "access", return_value=False):
+            page = self.picker("folder", self.tmp)
+            self.assertFalse(page.go.isEnabled())
+
+    def test_picker_starts_nearby_when_a_folder_is_gone(self):
+        page = self.picker("items", os.path.join(self.src, "gone", "too"))
+        self.assertEqual(page.here, self.src)
+        self.until(lambda: page.side.count() > 1)
 
     def test_separate_archives(self):
         page = self.set_up_items()

@@ -5,6 +5,7 @@ many-core machines. It makes standard `.zip` archives that Windows Explorer, mac
 7-Zip and `unzip` can open.
 
 ![Compressing files](docs/compress.png)
+![Choosing files and folders](docs/choose.png)
 ![Browsing an archive](docs/browse.png)
 ![More options](docs/options.png)
 
@@ -22,6 +23,9 @@ In PyCharm: open `turbozip.py` and press Run.
 ## What it does
 
 - **Compress:** drop, paste or add files and folders, then press *Compress*.
+- **Choosing files:** one window picks files and folders together. It has your usual
+  places, recent folders and drives at the side, searches the folders below, and can
+  add the folder you are in or everything inside it.
 - **Open archives:** drop a `.zip` to browse, search, preview and extract all of it or
   only what you select.
 - **Leave out the top folder:** packs only what is inside a folder, without the folder
@@ -30,7 +34,7 @@ In PyCharm: open `turbozip.py` and press Run.
 - **More options:** password, files to leave out, processor use, a separate `.zip` per
   item, and opening the folder when done. It shows how many options are on.
 - Light and dark appearance, following the system unless you choose one.
-- Shortcuts: Ctrl+V paste, Ctrl+O open, Ctrl+N new, Ctrl+F search, Ctrl+Enter start.
+- Shortcuts: Ctrl+V paste, Ctrl+O choose files, Ctrl+N new, Ctrl+F search, Ctrl+Enter start.
 
 ## Smart help
 
