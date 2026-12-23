@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TurboZip desktop app. Needs PySide6 (pip install PySide6-Essentials) and
+"""TurboZip desktop app. Needs PySide6 (pip install -r requirements.txt) and
 turbozip.py in the same folder. Run either file to start it."""
 from __future__ import annotations
 
@@ -8,21 +8,20 @@ import re
 import sys
 import threading
 import time
-import zipfile
 
-from PySide6.QtCore import (QAbstractTableModel, QByteArray, QEasingCurve,
+from PySide6.QtCore import (QAbstractTableModel, QBuffer, QByteArray, QEasingCurve,
                             QItemSelectionModel, QModelIndex, QObject,
                             QRectF, QSettings, QSize, Qt, QTimer, QUrl,
                             QVariantAnimation, Signal)
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QKeySequence,
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QImageReader, QKeySequence,
                            QPainter, QPainterPath, QPalette, QPen, QPixmap,
                            QShortcut)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup,
-                               QCheckBox, QFileDialog, QFrame, QHBoxLayout,
-                               QHeaderView, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QMessageBox, QPushButton,
-                               QSizePolicy, QStackedWidget, QTableView,
+                               QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
+                               QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton,
+                               QScrollArea, QSizePolicy, QStackedWidget, QTableView,
                                QToolButton, QVBoxLayout, QWidget)
 
 import turbozip as tz
@@ -80,6 +79,13 @@ QLineEdit {{ background: {raised}; border: 1px solid {line}; border-radius: 8px;
     padding: 0 10px; min-height: 34px; selection-background-color: {accent};
     selection-color: {on_accent}; }}
 QLineEdit:focus {{ border: 2px solid {accent}; padding: 0 9px; }}
+QScrollArea, #plain {{ background: transparent; border: none; }}
+#more {{ background: transparent; border: 2px solid transparent; text-align: left;
+    padding: 0; color: {link}; font-weight: 600; }}
+#more:hover {{ background: {raised}; }}
+#more:focus {{ border: 2px solid {accent}; }}
+QPlainTextEdit {{ background: {card}; border: 1px solid {line}; border-radius: 8px;
+    padding: 6px; selection-background-color: {accent}; selection-color: {on_accent}; }}
 QListWidget, QTableView {{ background: transparent; border: none; outline: none; }}
 QListWidget::item {{ border-radius: 8px; }}
 QListWidget::item:selected {{ background: {select}; }}
@@ -89,6 +95,7 @@ QTableView::item:selected {{ background: {select}; color: {ink}; }}
 QHeaderView {{ background: transparent; }}
 QHeaderView::section {{ background: transparent; border: none; color: {soft};
     border-bottom: 1px solid {line}; padding: 7px 8px; font-size: 13px; }}
+QHeaderView::up-arrow, QHeaderView::down-arrow {{ image: none; width: 0; height: 0; }}
 QScrollBar:vertical {{ background: transparent; width: 11px; margin: 2px; }}
 QScrollBar::handle:vertical {{ background: {track}; border-radius: 3px; min-height: 36px; }}
 QScrollBar::handle:vertical:hover {{ background: {soft}; }}
@@ -100,6 +107,9 @@ ICONS = {
     "folder": '<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
     "file": '<path d="M13.5 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.500z M13.500 3v5.500H19"/>',
     "archive": '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M12 3v2m0 2v2m0 2v2"/><rect x="10.200" y="14.500" width="3.600" height="3.600" rx="1"/>',
+    "eye": '<path d="M2.500 12S6 5.500 12 5.500 21.500 12 21.500 12 18 18.500 12 18.500 2.500 12 2.500 12z"/><circle cx="12" cy="12" r="2.800"/>',
+    "down": '<path d="M6 9.500l6 6 6-6"/>',
+    "right": '<path d="M9.500 6l6 6-6 6"/>',
     "close": '<path d="M7 7l10 10M17 7L7 17"/>',
     "search": '<circle cx="11" cy="11" r="6"/><path d="M15.500 15.500L20 20"/>',
     "system": '<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="COLOR"/>',
@@ -283,6 +293,21 @@ class Switch(QCheckBox):
         p.drawText(self.rect().adjusted(48, 0, 0, 0), Qt.AlignVCenter, self.text())
 
 
+class PasswordField(QLineEdit):
+    """Hides what is typed, with an eye button to show it."""
+
+    def __init__(self, hint):
+        super().__init__()
+        self.setPlaceholderText(hint)
+        self.setAccessibleName("Password")
+        self.setEchoMode(QLineEdit.Password)
+        self.eye = self.addAction(QIcon(), QLineEdit.TrailingPosition)
+        self.eye.setToolTip("Show or hide the password")
+        self.eye.triggered.connect(lambda: self.setEchoMode(
+            QLineEdit.Normal if self.echoMode() == QLineEdit.Password
+            else QLineEdit.Password))
+
+
 class SizeBar(QWidget):
     """Progress while working; afterwards, the archive's share of the original."""
 
@@ -335,6 +360,7 @@ class Task(QObject):
     def __init__(self, function):
         super().__init__()
         self.function, self.cancel, self.last = function, threading.Event(), 0.0
+        self.error = None
         self.thread_ = threading.Thread(target=self.work, daemon=True)
 
     def start(self):
@@ -353,6 +379,7 @@ class Task(QObject):
         except tz.Cancelled:
             signal, value = self.cancelled, ()
         except Exception as error:            # shown to the user
+            self.error = error
             signal, value = self.failed, (str(error) or repr(error),)
         try:
             signal.emit(*value)
@@ -361,25 +388,22 @@ class Task(QObject):
 
 
 class Row:
-    __slots__ = ("name", "path", "folder", "size", "packed", "date", "count")
+    __slots__ = ("name", "path", "folder", "size", "packed", "date", "count",
+                 "info")
 
-    def __init__(self, name, path, folder, size=0, packed=0, date=None):
+    def __init__(self, name, path, folder, size=0, packed=0, date=None,
+                 info=None):
         self.name, self.path, self.folder = name, path, folder
         self.size, self.packed, self.date, self.count = size, packed, date, 0
+        self.info = info
 
 
 class Listing:
     """An archive's contents, arranged by folder."""
 
     def __init__(self, path):
-        try:
-            with zipfile.ZipFile(path) as opened:
-                infos = opened.infolist()
-        except zipfile.BadZipFile:
-            raise tz.TurboZipError("This file is not a zip archive, or it is "
-                                   "damaged.") from None
-        except OSError as error:
-            raise tz.TurboZipError(f"Cannot open the file: {error.strerror}") from None
+        infos = tz.read_directory(path)
+        self.locked = any(i.flag_bits & 1 for i in infos)
         self.path = path
         self.root = Row("", "", True)
         self.rows, self.children, self.files = {"": self.root}, {"": []}, []
@@ -390,7 +414,7 @@ class Listing:
                 continue
             parent = self.folder(name.rpartition("/")[0] + "/" if "/" in name else "")
             row = Row(name.rpartition("/")[2], name, False, info.file_size,
-                      info.compress_size, info.date_time)
+                      info.compress_size, info.date_time, info)
             self.children[parent.path].append(row)
             self.files.append(row)
             while True:
@@ -451,6 +475,7 @@ class ArchiveModel(QAbstractTableModel):
         self.changePersistentIndexList(
             old, [self.index(places[id(r)], c) for r, c in picked])
         self.layoutChanged.emit()
+        self.headerDataChanged.emit(Qt.Horizontal, 0, 3)
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.rows)
@@ -461,7 +486,8 @@ class ArchiveModel(QAbstractTableModel):
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if orientation == Qt.Horizontal:
             if role == Qt.DisplayRole:
-                return self.HEADERS[section]
+                arrow = " \u2191" if self.order == Qt.AscendingOrder else " \u2193"
+                return self.HEADERS[section] + (arrow if section == self.column else "")
             if role == Qt.TextAlignmentRole:
                 return int((Qt.AlignRight if section in (1, 2) else Qt.AlignLeft)
                            | Qt.AlignVCenter)
@@ -522,7 +548,7 @@ class SourceRow(QWidget):
     def __init__(self, path, remove):
         super().__init__()
         self.path, self.is_folder = path, os.path.isdir(path)
-        self.files = self.size = None
+        self.files = self.size = self.counter = None
         row = QHBoxLayout(self)
         row.setContentsMargins(10, 6, 6, 6)
         row.setSpacing(10)
@@ -562,7 +588,9 @@ class CompressPage(QWidget):
 
     def __init__(self, window):
         super().__init__()
-        self.window_, self.counting, self.custom_name = window, set(), False
+        self.window_, self.counting, self.custom_name = window, set(), ""
+        self.recount = QTimer(self, singleShot=True, interval=350)
+        self.recount.timeout.connect(self.count_all)
         self.folder = os.path.expanduser("~")
         page = QHBoxLayout(self)
         page.setContentsMargins(0, 0, 0, 0)
@@ -606,8 +634,20 @@ class CompressPage(QWidget):
 
         right = card()
         right.setFixedWidth(336)
-        column = QVBoxLayout(right)
-        column.setContentsMargins(18, 16, 18, 18)
+        outer = QVBoxLayout(right)
+        outer.setContentsMargins(0, 8, 0, 18)
+        outer.setSpacing(0)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.viewport().setObjectName("plain")
+        self.scroll.setFocusPolicy(Qt.NoFocus)
+        inner = QWidget()
+        inner.setObjectName("plain")
+        self.scroll.setWidget(inner)
+        outer.addWidget(self.scroll, 1)
+        column = QVBoxLayout(inner)
+        column.setContentsMargins(18, 8, 18, 4)
         column.setSpacing(8)
         column.addWidget(label("Archive name", "heading"))
         self.name = QLineEdit()
@@ -630,14 +670,113 @@ class CompressPage(QWidget):
         self.hint.setMinimumHeight(38)
         self.hint.setAlignment(Qt.AlignTop)
         column.addWidget(self.hint)
-        column.addSpacing(4)
         self.verify = Switch("Check the archive afterwards")
         self.verify.setToolTip("Reads everything back and compares checksums")
         column.addWidget(self.verify)
+        self.more = button("", self.toggle_more, "more")
+        column.addWidget(self.more)
+        column.addWidget(self.build_more())
         column.addStretch()
         self.go = button("Compress", self.start, "primary", "Ctrl+Return")
-        column.addWidget(self.go)
+        outer.addSpacing(10)
+        row = QHBoxLayout()
+        row.setContentsMargins(18, 0, 18, 0)
+        row.addWidget(self.go)
+        outer.addLayout(row)
         page.addWidget(right)
+        self.refresh()
+
+    CORES = (1, 0.5, 0)                       # shares of the processor; 0 is one core
+
+    def build_more(self):
+        self.extra = QWidget()
+        self.extra.setObjectName("plain")
+        column = QVBoxLayout(self.extra)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(8)
+        column.addWidget(label("Password", "heading"))
+        self.password = PasswordField("No password")
+        column.addWidget(self.password)
+        ready = tz.passwords_available()
+        self.password.setEnabled(ready)
+        column.addWidget(label(
+            "Strong AES-256. Opens in 7-Zip, WinRAR and TurboZip, but not in "
+            "Windows Explorer. File names stay visible." if ready else
+            "To use passwords, install the package \u201ccryptography\u201d and "
+            "start TurboZip again.", "small", True))
+        column.addSpacing(6)
+        column.addWidget(label("Leave out", "heading"))
+        self.junk = Switch("Junk and cache files")
+        self.junk.setToolTip("Leaves out: " + ", ".join(tz.JUNK))
+        self.no_hidden = Switch("Hidden files")
+        self.exclude = QLineEdit()
+        self.exclude.setPlaceholderText("Also: *.log, node_modules")
+        self.exclude.setAccessibleName("Names to leave out, separated by commas")
+        self.exclude.setToolTip("Names to leave out, separated by commas. "
+                                "* stands for any text.")
+        for made in (self.junk, self.no_hidden, self.exclude):
+            column.addWidget(made)
+        column.addSpacing(6)
+        column.addWidget(label("Processor use", "heading"))
+        self.cores = Segments(("Full speed", "Half", "One core"),
+                              ("Fastest", "Leaves room for other programs",
+                               "Slowest, for working in the background"))
+        column.addWidget(self.cores)
+        column.addSpacing(6)
+        column.addWidget(label("Result", "heading"))
+        self.separate = Switch("A separate .zip for each item")
+        self.open_after = Switch("Open the folder when done")
+        column.addWidget(self.separate)
+        column.addWidget(self.open_after)
+        column.addSpacing(6)
+        column.addWidget(button("Reset these options", self.reset_more))
+        self.extra.hide()
+        for signal in (self.junk.toggled, self.no_hidden.toggled,
+                       self.exclude.textChanged):
+            signal.connect(lambda _: self.recount.start())
+        for signal in (self.password.textChanged, self.exclude.textChanged,
+                       self.junk.toggled, self.no_hidden.toggled, self.cores.changed,
+                       self.separate.toggled, self.open_after.toggled):
+            signal.connect(lambda _: self.refresh())
+        return self.extra
+
+    def toggle_more(self):
+        self.extra.setVisible(self.extra.isHidden())
+        self.show_more_title()
+        if not self.extra.isHidden():         # bring the new part into view
+            QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(
+                self.more.y() - 8))
+
+    def show_more_title(self):
+        active = sum((bool(self.password.text()), self.junk.isChecked(),
+                      self.no_hidden.isChecked(), bool(self.patterns()),
+                      self.cores.value() > 0, self.separate.isChecked(),
+                      self.open_after.isChecked()))
+        self.more.setText("More options" + (f" ({active} on)" if active else ""))
+        self.more.setIcon(icon("right" if self.extra.isHidden() else "down",
+                               theme["link"]))
+
+    def reset_more(self):
+        self.password.clear()
+        self.exclude.clear()
+        self.cores.choose(0)
+        for made in (self.junk, self.no_hidden, self.separate, self.open_after):
+            made.setChecked(False)
+
+    def patterns(self):
+        return [p.strip() for p in re.split("[,;]", self.exclude.text()) if p.strip()]
+
+    def filters(self):
+        junk = list(tz.JUNK) if self.junk.isChecked() else []
+        return dict(exclude=self.patterns() + junk,
+                    hidden=not self.no_hidden.isChecked())
+
+    def workers(self):
+        return max(1, int(tz.cpu_count() * self.CORES[self.cores.value()]))
+
+    def count_all(self):
+        for row in self.rows():
+            self.count(row)
         self.refresh()
 
     def rows(self):
@@ -645,6 +784,8 @@ class CompressPage(QWidget):
 
     def repaint_icons(self):
         self.empty.repaint_icons()
+        self.password.eye.setIcon(icon("eye"))
+        self.show_more_title()
         for row in self.rows():
             row.repaint_icons()
 
@@ -665,13 +806,14 @@ class CompressPage(QWidget):
         self.refresh()
 
     def count(self, row):
-        path = row.path
-        task = Task(lambda _: tz.scan([path]))
+        path, filters = row.path, self.filters()
+        task = row.counter = Task(lambda _: tz.scan([path], **filters))
+        row.files = None
 
         def finish(found=None):
             self.counting.discard(task)
-            if row not in self.rows():
-                return
+            if row not in self.rows() or row.counter is not task:
+                return                        # removed, or counted again since
             row.files = len(found[0]) if found else 0
             row.size = sum(f.size for f in found[0]) if found else 0
             row.detail.setText(
@@ -692,11 +834,11 @@ class CompressPage(QWidget):
 
     def clear(self):
         self.list.clear()
-        self.custom_name = False
+        self.custom_name = ""
         self.refresh()
 
     def name_edited(self, text):
-        self.custom_name = bool(text)
+        self.custom_name = text               # what was typed, or "" for automatic
         self.refresh()
 
     def refresh(self):
@@ -708,7 +850,13 @@ class CompressPage(QWidget):
             f"{tz.human(sum(r.size for r in rows))}" if ready else "Counting files...")
         if not self.custom_name:
             self.name.setText(self.suggest(rows))
+        self.name.setEnabled(not self.separate.isChecked())
+        if self.separate.isChecked():
+            self.name.setText("Named after each item")
+        elif self.custom_name:
+            self.name.setText(self.custom_name)
         self.where.show_path(self.folder)
+        self.show_more_title()
         self.go.setEnabled(bool(rows) and not self.window_.busy())
 
     def suggest(self, rows):
@@ -739,36 +887,68 @@ class CompressPage(QWidget):
         rows = self.rows()
         if not rows or self.window_.busy():
             return
-        name = self.name.text().strip() or "Archive"
-        if not name.lower().endswith(".zip"):
-            name += ".zip"
-        if re.search(r'[/\\]' if os.name != "nt" else r'[<>:"/\\|?*]', name):
-            self.window_.job.show_problem("The archive name contains a character "
-                                          "that is not allowed in file names.")
-            return
-        output = os.path.join(self.folder, name)
-        if os.path.exists(output) and not self.window_.confirm(
-                f"Replace \u201c{name}\u201d?",
-                "A file with this name already exists in that folder.", "Replace"):
-            return
-        sources, level = [r.path for r in rows], self.LEVELS[self.level.value()]
+        separate, folder = self.separate.isChecked(), self.folder
+        if separate:                          # (sources, output or None to choose)
+            title, plans = plural(len(rows), "archive"), [([r.path], None) for r in rows]
+        else:
+            title = self.name.text().strip() or "Archive"
+            if not title.lower().endswith(".zip"):
+                title += ".zip"
+            if re.search(r'[/\\]' if os.name != "nt" else r'[<>:"/\\|?*]', title):
+                self.window_.job.show_problem("The archive name contains a character "
+                                              "that is not allowed in file names.")
+                return
+            output = os.path.join(folder, title)
+            if os.path.exists(output) and not self.window_.confirm(
+                    f"Replace \u201c{title}\u201d?",
+                    "A file with this name already exists in that folder.", "Replace"):
+                return
+            plans = [([r.path for r in rows], output)]
+        level, workers = self.LEVELS[self.level.value()], self.workers()
+        password, filters = self.password.text() or None, self.filters()
         verify = self.verify.isChecked()
+        all_size, all_files = (sum(getattr(r, name) or 0 for r in rows)
+                               for name in ("size", "files"))
 
         def work(task):
-            result = tz.compress(sources, output, level, None, True, task.report,
-                                 task.cancel)
-            if verify:
-                task.progress.emit("Checking the archive")
-                try:
-                    tz.extract(output, None, None, False, task.report, task.cancel)
-                except tz.Cancelled:
-                    return result, False      # the finished archive is kept
-            return result, verify
+            results, size, files = [], 0, 0
+            for paths, output in plans:
+                report = task.report
+                if output is None:            # a new name, so nothing is replaced
+                    base = os.path.basename(paths[0])
+                    if not os.path.isdir(paths[0]):
+                        base = os.path.splitext(base)[0]
+                    output = free_name(os.path.join(folder, base or "Archive"), ".zip")
 
-        self.window_.job.run("Compressing", name, work, self.finished)
+                    def report(done, _, count, __, size=size, files=files):
+                        task.report(min(size + done, all_size), all_size,
+                                    min(files + count, all_files), all_files)
+                results.append(tz.compress(paths, output, level, workers, not separate,
+                                           report, task.cancel, password, **filters))
+                size, files = size + results[-1].size, files + results[-1].files
+            checked = verify
+            if verify:
+                task.progress.emit("Checking the archive" + ("s" if separate else ""))
+                try:
+                    for result in results:
+                        tz.extract(result.path, None, workers, False, task.report,
+                                   task.cancel, None, password)
+                except tz.Cancelled:
+                    checked = False           # the finished archives are kept
+            return results, checked, bool(password)
+
+        self.window_.job.run("Compressing", title, work, self.finished,
+                             "Archives already finished were kept." if separate
+                             else "Nothing was changed.")
 
     def finished(self, outcome):
-        result, checked = outcome
+        results, checked, locked = outcome
+        result, many = results[0], len(results) > 1
+        if many:
+            result = tz.Result(
+                result.path, *(sum(getattr(r, name) for r in results)
+                               for name in ("files", "size", "packed", "seconds")),
+                [item for r in results for item in r.skipped])
         job = self.window_.job
         share = result.packed / result.size if result.size else 1
         if not result.size:
@@ -780,10 +960,15 @@ class CompressPage(QWidget):
         words += f". {plural(result.files, 'file')} in {duration(result.seconds)}"
         if checked:
             words += ", checked and intact"
-        job.show_done(f"{os.path.basename(result.path)} is ready", words + ".", share,
-                      result.path, result.skipped,
+        if locked:
+            words += ". Password protected"
+        job.show_done(f"{len(results)} archives are ready" if many
+                      else f"{os.path.basename(result.path)} is ready", words + ".",
+                      share, result.path, result.skipped, None if many else
                       lambda: self.window_.open_archive(result.path))
-        self.custom_name = False
+        if self.open_after.isChecked():
+            job.reveal()
+        self.custom_name = ""
         self.refresh()
 
 
@@ -791,7 +976,7 @@ class ArchivePage(QWidget):
     def __init__(self, window):
         super().__init__()
         self.window_, self.listing, self.here, self.loading = window, None, "", None
-        self.destination = ""
+        self.destination, self.password, self.peek = "", None, None
         page = QVBoxLayout(self)
         page.setContentsMargins(0, 0, 0, 0)
         frame = card()
@@ -803,6 +988,9 @@ class ArchivePage(QWidget):
         self.empty = EmptyState("archive", "Drop a .zip here to look inside",
                                 "Browse it, search it, and extract all or part of it.",
                                 [button("Open archive", self.pick)])
+        self.recent = QVBoxLayout()
+        self.recent.setSpacing(0)
+        self.empty.layout().insertLayout(self.empty.layout().count() - 1, self.recent)
         self.stack.addWidget(self.empty)
 
         view = QWidget()
@@ -876,6 +1064,9 @@ class ArchivePage(QWidget):
         self.where = PathLabel()
         bottom.addWidget(self.where, 1)
         bottom.addWidget(button("Change", self.pick_destination))
+        self.view_button = button("Preview", self.preview, "",
+                                  "Look at the selected file without extracting it")
+        bottom.addWidget(self.view_button)
         self.test = button("Test", self.start_test, "",
                            "Check that every file in the archive is intact")
         bottom.addWidget(self.test)
@@ -908,13 +1099,15 @@ class ArchivePage(QWidget):
 
         def finish(listing):
             if self.loading is task:          # not replaced by a newer request
-                self.loading, self.listing = None, listing
+                self.loading, self.listing, self.password = None, listing, None
+                self.window_.remember(path)
                 self.destination = free_name(os.path.splitext(path)[0])
                 self.title.show_path(os.path.basename(path))
                 root = listing.root
                 self.stats.setText(f"{plural(root.count, 'file')}, "
                                    f"{tz.human(root.size)} unpacked, "
-                                   f"{tz.human(root.packed)} packed")
+                                   f"{tz.human(root.packed)} packed"
+                                   + (", password protected" if listing.locked else ""))
                 self.search.clear()
                 self.wait.stop()
                 self.stack.setCurrentIndex(1)
@@ -923,6 +1116,8 @@ class ArchivePage(QWidget):
         def fail(message):
             if self.loading is task:
                 self.loading = None
+                self.window_.remember(path, False)
+                self.show_recent()
                 self.window_.job.show_problem(f"{os.path.basename(path)}: {message}")
 
         task.done.connect(finish)
@@ -947,8 +1142,12 @@ class ArchivePage(QWidget):
                         QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
 
     def enter(self, index):
-        if index.isValid() and self.model.rows[index.row()].folder:
+        if not index.isValid():
+            return
+        if self.model.rows[index.row()].folder:
             self.go_to(self.model.rows[index.row()].path)
+        else:
+            self.preview()
 
     def show_rows(self):
         if not self.listing:
@@ -1002,7 +1201,64 @@ class ArchivePage(QWidget):
         self.where.show_path(self.destination)
         idle = self.listing is not None and not self.window_.busy()
         self.go.setEnabled(idle)
+        picked = self.selected() if count == 1 else []
+        self.view_button.setEnabled(bool(picked) and not picked[0].folder)
         self.test.setEnabled(idle)
+
+    def show_recent(self):
+        while self.recent.count():
+            old = self.recent.takeAt(0).widget()
+            old.hide()
+            old.deleteLater()
+        paths = [p for p in self.window_.recent() if os.path.isfile(p)]
+        if paths:
+            title = label("Recent", "small")
+            title.setAlignment(Qt.AlignCenter)
+            title.setContentsMargins(0, 18, 0, 2)
+            self.recent.addWidget(title)
+        for path in paths:
+            name = self.fontMetrics().elidedText(os.path.basename(path),
+                                                 Qt.ElideMiddle, 340)
+            self.recent.addWidget(
+                button(name.replace("&", "&&"),
+                       lambda p=path: self.window_.open_archive(p), "crumb", path),
+                0, Qt.AlignCenter)
+
+    def unlock(self, problem=""):
+        """Make sure there is a password if one is needed; False if not given."""
+        if not self.listing.locked or self.password and not problem:
+            return True
+        self.password = self.window_.ask_password(
+            os.path.basename(self.listing.path), problem) or None
+        return self.password is not None
+
+    def retry(self, action):
+        return lambda problem: self.unlock(problem) and action()
+
+    def preview(self):
+        rows = self.selected()
+        if len(rows) != 1 or rows[0].folder or self.peek or not self.unlock():
+            return
+        row, archive, password = rows[0], self.listing.path, self.password
+        picture = row.name.rpartition(".")[2].lower() in Preview.PICTURES
+        limit = Preview.PICTURE_LIMIT if picture else Preview.TEXT_LIMIT
+        task = self.peek = Task(lambda _: tz.read_member(archive, row.info, limit,
+                                                         password))
+
+        def finish(data):
+            self.peek = None
+            Preview(self.window_, row, data, picture).exec()
+
+        def fail(text):
+            self.peek = None
+            if isinstance(task.error, tz.PasswordError):
+                self.retry(self.preview)(text)
+            else:
+                self.window_.tell("That file cannot be shown", text)
+
+        task.done.connect(finish)
+        task.failed.connect(fail)
+        task.start()
 
     def pick_destination(self):
         folder = QFileDialog.getExistingDirectory(self, "Extract into",
@@ -1014,8 +1270,9 @@ class ArchivePage(QWidget):
             self.refresh()
 
     def start(self):
-        if not self.listing or self.window_.busy():
+        if not self.listing or self.window_.busy() or not self.unlock():
             return
+        password, workers = self.password, self.window_.compress.workers()
         archive, only = self.listing.path, [r.path for r in self.selected()] or None
         # Something may have appeared there since the archive was opened.
         self.destination = target = free_name(self.destination)
@@ -1032,18 +1289,83 @@ class ArchivePage(QWidget):
 
         self.window_.job.run(
             "Extracting", os.path.basename(archive),
-            lambda task: tz.extract(archive, target, None, False, task.report,
-                                    task.cancel, only), finish)
+            lambda task: tz.extract(archive, target, workers, False, task.report,
+                                    task.cancel, only, password), finish,
+            "Files already extracted were kept.", self.retry(self.start))
 
     def start_test(self):
-        archive = self.listing.path
+        if self.window_.busy() or not self.unlock():
+            return
+        archive, password = self.listing.path, self.password
         self.window_.job.run(
             "Testing", os.path.basename(archive),
-            lambda task: tz.extract(archive, None, None, False, task.report, task.cancel),
+            lambda task: tz.extract(archive, None, None, False, task.report, task.cancel,
+                                    None, password),
             lambda result: self.window_.job.show_done(
                 "The archive is intact",
                 f"All {plural(result.files, 'file')} match their checksums. "
-                f"Took {duration(result.seconds)}.", None, None, []))
+                f"Took {duration(result.seconds)}.", None, None, []),
+            "Nothing was changed.", self.retry(self.start_test))
+
+
+class Preview(QDialog):
+    """Shows a text file or picture from an archive. Never runs anything."""
+    PICTURES = {"png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff"}
+    PICTURE_LIMIT, TEXT_LIMIT = 64 << 20, 512 << 10
+
+    def __init__(self, window, row, data, picture):
+        super().__init__(window)
+        self.setWindowTitle(row.name)
+        self.resize(760, 560)
+        column = QVBoxLayout(self)
+        column.setContentsMargins(18, 14, 18, 16)
+        column.setSpacing(10)
+        title = PathLabel("title")
+        title.show_path(row.name)
+        column.addWidget(title)
+        self.note = label(tz.human(row.size), "small")
+        column.addWidget(self.note)
+        image = self.read_picture(data) if picture else None
+        if image is not None and not image.isNull():
+            self.note.setText(f"{self.pixels}, {tz.human(row.size)}")
+            body = QLabel(alignment=Qt.AlignCenter)
+            body.setPixmap(QPixmap.fromImage(image))
+        elif picture or b"\0" in data[:8192]:
+            body = label("There is no preview for this kind of file.\n"
+                         "Extract it to open it.", "soft")
+            body.setAlignment(Qt.AlignCenter)
+        else:
+            try:                              # the end may cut a letter in two
+                text = data.decode("utf-8", "strict" if len(data) == row.size
+                                   else "ignore")
+            except UnicodeDecodeError:
+                text = data.decode("cp1252", "replace")
+            body = QPlainTextEdit(text)
+            body.setReadOnly(True)
+            body.setLineWrapMode(QPlainTextEdit.NoWrap)
+            body.setStyleSheet("font-family: monospace, Consolas, Menlo;")
+            if len(data) < row.size:
+                self.note.setText(f"Showing the first {tz.human(len(data))} of "
+                                  f"{tz.human(row.size)}")
+        self.body = body
+        column.addWidget(body, 1)
+        bottom = QHBoxLayout()
+        bottom.addStretch()
+        bottom.addWidget(button("Close", self.accept))
+        column.addLayout(bottom)
+
+    def read_picture(self, data):
+        buffer = QBuffer()
+        buffer.setData(QByteArray(data))
+        buffer.open(QBuffer.ReadOnly)
+        reader = QImageReader(buffer)
+        reader.setAutoTransform(True)
+        size = reader.size()
+        self.pixels = f"{size.width():,} \u00d7 {size.height():,} pixels"
+        image = reader.read()
+        if image.width() > 720 or image.height() > 420:
+            image = image.scaled(720, 420, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        return image
 
 
 class JobPanel(QFrame):
@@ -1093,10 +1415,12 @@ class JobPanel(QFrame):
         for made in (self.warn, self.inside, self.show_file, self.stop, self.dismiss):
             made.setVisible(made in shown)
 
-    def run(self, verb, name, work, finish):
+    def run(self, verb, name, work, finish, after_cancel="Nothing was changed.",
+            on_password=None):
         if self.task:
             return
         self.verb, self.name, self.began = verb, name, time.monotonic()
+        self.after_cancel = after_cancel
         self.set_title(f"{verb} {name}")
         self.detail.setText("Looking through the files...")
         self.bar.set(0)
@@ -1107,7 +1431,16 @@ class JobPanel(QFrame):
         task = self.task = Task(work)
         task.progress.connect(self.progress)
         task.done.connect(lambda value: (self.end(), finish(value)))
-        task.failed.connect(lambda text: (self.end(), self.show_problem(text)))
+
+        def fail(text):
+            self.end()
+            if on_password and isinstance(task.error, tz.PasswordError):
+                self.hide()
+                on_password(text)
+            else:
+                self.show_problem(text)
+
+        task.failed.connect(fail)
         task.cancelled.connect(lambda: (self.end(), self.show_cancelled()))
         self.window_.job_changed()
         task.start()
@@ -1144,8 +1477,7 @@ class JobPanel(QFrame):
 
     def show_cancelled(self):
         self.set_title(f"{self.verb} was cancelled")
-        self.detail.setText("Files already extracted were kept."
-                            if self.verb == "Extracting" else "Nothing was changed.")
+        self.detail.setText(self.after_cancel)
         self.bar.hide()
         self.buttons(self.dismiss)
         self.show()
@@ -1291,7 +1623,10 @@ class Window(QWidget):
         except (TypeError, ValueError):
             level = 1
         self.compress.level.choose(level if 0 <= level < 4 else 1)
-        self.compress.verify.setChecked(self.settings.value("verify", "false") in ("true", True))
+        for name, made in self.saved_switches():
+            made.setChecked(self.settings.value(name, "false") in ("true", True))
+        self.compress.exclude.setText(str(self.settings.value("exclude", "") or ""))
+        self.archive.show_recent()
         self.mode = self.settings.value("look", "system")
         size = self.settings.value("geometry")
         if size:
@@ -1339,6 +1674,20 @@ class Window(QWidget):
         for part in (self.compress, self.archive, self.job):
             part.repaint_icons()
 
+    # Settings. The password is never saved.
+    def saved_switches(self):
+        page = self.compress
+        return (("verify", page.verify), ("junk", page.junk),
+                ("no_hidden", page.no_hidden), ("open_after", page.open_after))
+
+    def recent(self):
+        saved = self.settings.value("recent") or []
+        return [saved] if isinstance(saved, str) else list(saved)
+
+    def remember(self, path, keep=True):
+        others = [p for p in self.recent() if p != path]
+        self.settings.setValue("recent", ([path] if keep else []) + others[:4])
+
     # Shared by the pages
     def busy(self):
         return self.job.task is not None
@@ -1368,6 +1717,14 @@ class Window(QWidget):
         box.setDefaultButton(box.addButton(QMessageBox.Cancel))
         box.exec()
         return box.clickedButton() is yes
+
+    def ask_password(self, name, problem=""):
+        box = QInputDialog(self)
+        box.setWindowTitle("Password")
+        box.setLabelText((problem + "\n" if problem else "") + f"Password for {name}:")
+        box.setTextEchoMode(QLineEdit.Password)
+        box.setOkButtonText("Unlock")
+        return box.textValue() if box.exec() else ""
 
     def tell(self, title, text):
         box = QMessageBox(self)
@@ -1427,7 +1784,9 @@ class Window(QWidget):
             return
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("level", self.compress.level.value())
-        self.settings.setValue("verify", self.compress.verify.isChecked())
+        for name, made in self.saved_switches():
+            self.settings.setValue(name, made.isChecked())
+        self.settings.setValue("exclude", self.compress.exclude.text())
         event.accept()
 
 

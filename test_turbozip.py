@@ -191,6 +191,85 @@ class TurboZipTests(unittest.TestCase):
         with self.assertRaises(tz.TurboZipError):
             tz.extract(self.zip, os.path.join(self.tmp, "no"), only=["nope"])
 
+    @unittest.skipUnless(tz.passwords_available(), "cryptography is not installed")
+    def test_passwords(self):
+        self.sample()
+        secret = "p\u00e4ss w0rd"
+        tz.compress([self.src], self.zip, password=secret)
+        out = os.path.join(self.tmp, "own")
+        for wrong in (None, "nope"):
+            with self.assertRaises(tz.PasswordError):
+                tz.extract(self.zip, out, password=wrong)
+            self.assertFalse(os.path.exists(out))
+        tz.extract(self.zip, out, password=secret)
+        self.assertEqual(tree(self.src), tree(os.path.join(out, "src")))
+        salts, start = set(), 0
+        with open(self.zip, "rb") as f:
+            data = f.read()
+        with zipfile.ZipFile(self.zip) as z:
+            for info in z.infolist():
+                self.assertEqual(info.CRC, 0)       # would reveal the content
+                if not info.is_dir():
+                    start = info.header_offset + 30 + len(info.filename.encode()) + 11
+                    salts.add(data[start:start + 16])
+            self.assertEqual(len(salts), sum(not i.is_dir() for i in z.infolist()))
+        with open(self.zip, "r+b") as f:            # change one encrypted byte
+            f.seek(start + 40)
+            f.write(bytes([data[start + 40] ^ 1]))
+        with self.assertRaises(tz.TurboZipError):
+            tz.extract(self.zip, password=secret)
+
+    @unittest.skipUnless(shutil.which("7z") and tz.passwords_available(), "needs 7z")
+    def test_passwords_work_with_7zip(self):
+        self.sample()
+        tz.compress([self.src], self.zip, password="secret")
+        out = os.path.join(self.tmp, "seven")
+        done = subprocess.run(["7z", "x", "-psecret", "-o" + out, self.zip],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(tree(self.src), tree(os.path.join(out, "src")))
+        for method in ("AES128", "AES192", "AES256", "ZipCrypto"):
+            with self.subTest(method=method):
+                theirs = os.path.join(self.tmp, method + ".zip")
+                subprocess.run(["7z", "a", "-tzip", "-psecret", "-mem=" + method,
+                                theirs, os.path.join(self.src, "sub"),
+                                os.path.join(self.src, "one.bin")],
+                               capture_output=True, check=True)
+                for wrong in (None, "nope"):
+                    # The old format cannot always tell a wrong password at once.
+                    with self.assertRaises(tz.TurboZipError):
+                        tz.extract(theirs, password=wrong)
+                self.assertEqual(tz.extract(theirs, password="secret").files, 2)
+
+    def test_other_compression_methods(self):
+        for method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+            with zipfile.ZipFile(self.zip, "w", method) as z:
+                z.writestr("a.txt", b"hello" * 1000)
+            out = os.path.join(self.tmp, str(method))
+            tz.extract(self.zip, out)
+            self.assertEqual(os.path.getsize(os.path.join(out, "a.txt")), 5000)
+
+    def test_leaving_things_out(self):
+        for name in ("keep.txt", "x.LOG", ".hidden", "node_modules/a.js", ".DS_Store",
+                     "docs/a.pdf", "docs/b.txt", "deep/docs/c.pdf", "a.tmp"):
+            self.put(name, b"x")
+
+        def names(**options):
+            return sorted(f.name[4:] for f in tz.scan([self.src], **options)[0])
+        self.assertEqual(len(names()), 9)
+        self.assertEqual(names(exclude=["*.log", "node_modules/", "docs/*.pdf", *tz.JUNK],
+                               hidden=False),
+                         ["deep/docs/c.pdf", "docs/b.txt", "keep.txt"])
+        only = os.path.join(self.src, "x.LOG")      # chosen by hand: always kept
+        self.assertEqual(len(tz.scan([only], exclude=["*.log"])[0]), 1)
+
+    def test_read_member(self):
+        self.put("a.txt", b"0123456789" * 100_000)
+        tz.compress([self.src], self.zip)
+        info = tz.read_directory(self.zip)[0]
+        self.assertEqual(tz.read_member(self.zip, info, 15), b"012345678901234")
+        self.assertEqual(len(tz.read_member(self.zip, info, 1 << 30)), 1_000_000)
+
     def test_damage_is_detected(self):
         self.put("a.txt", bytes(range(256)) * 300)
         tz.compress([self.src], self.zip)

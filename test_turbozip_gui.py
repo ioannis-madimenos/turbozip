@@ -160,6 +160,101 @@ class AppTests(unittest.TestCase):
         self.assertTrue(self.window.isVisible())
         self.until(lambda: not self.window.isVisible())
 
+    def set_up_items(self):
+        page = self.window.compress
+        page.add([self.src])
+        self.until(lambda: page.rows()[0].files is not None)
+        return page
+
+    def test_filters_update_the_count_and_the_archive(self):
+        page = self.set_up_items()
+        page.exclude.setText("deep, *.log")
+        self.until(lambda: page.rows()[0].files == 2)
+        self.assertIn("(1 on)", page.more.text())
+        page.go.click()
+        self.until(lambda: not self.window.busy())
+        names = zipfile.ZipFile(os.path.join(self.tmp, "My files.zip")).namelist()
+        self.assertEqual(sorted(names), ["My files/a.txt", "My files/sub/b.txt"])
+        page.reset_more()
+        self.assertEqual(page.more.text(), "More options")
+
+    def test_separate_archives(self):
+        page = self.set_up_items()
+        page.add([os.path.join(self.src, "a.txt")])
+        page.name.setText("typed")
+        page.name_edited("typed")
+        page.verify.setChecked(True)
+        page.separate.setChecked(True)
+        self.assertFalse(page.name.isEnabled())
+        page.separate.setChecked(False)
+        self.assertEqual(page.name.text(), "typed")
+        page.separate.setChecked(True)
+        page.go.click()
+        self.until(lambda: not self.window.busy())
+        self.assertIn("2 archives", self.window.job.title.full)
+        self.assertEqual(sorted(n for n in os.listdir(self.tmp) if n.endswith("zip")),
+                         ["My files.zip", "a.zip"])
+
+    @unittest.skipUnless(tz.passwords_available(), "cryptography is not installed")
+    def test_password_from_start_to_end(self):
+        page = self.set_up_items()
+        page.password.setText("secret")
+        page.go.click()
+        self.until(lambda: not self.window.busy())
+        page = self.window.archive
+        self.window.job.inside.click()
+        self.until(lambda: page.listing)
+        self.assertIn("password protected", page.stats.text())
+        answers = ["wrong", "secret"]
+        with mock.patch.object(self.window, "ask_password",
+                               side_effect=lambda *_: answers.pop(0)) as ask:
+            page.go.click()
+            self.until(lambda: "Extracted" in self.window.job.title.full)
+            self.assertEqual(ask.call_count, 2)
+            page.test.click()                 # remembered while the archive is open
+            self.until(lambda: "intact" in self.window.job.title.full)
+            self.assertEqual(ask.call_count, 2)
+        self.window.close()
+        settings = self.window.settings
+        self.assertNotIn("secret", str([settings.value(k) for k in settings.allKeys()]))
+
+    def test_preview(self):
+        page = self.opened()
+        page.go_to("My files/")
+        page.table.selectRow(0)
+        self.assertFalse(page.view_button.isEnabled())
+        page.table.selectRow(1)
+        shown = []
+        with mock.patch.object(gui.Preview, "exec",
+                               lambda box: shown.append(box.body.toPlainText())):
+            page.view_button.click()
+            self.until(lambda: shown)
+        self.assertEqual(shown, ["a" * 5000])
+
+    def test_preview_of_a_picture_and_unknown_data(self):
+        from PySide6.QtCore import QBuffer, QByteArray
+        from PySide6.QtGui import QImage
+        store = QByteArray()
+        buffer = QBuffer(store)
+        buffer.open(QBuffer.WriteOnly)
+        image = QImage(1600, 900, QImage.Format_RGB32)
+        image.fill(0)
+        image.save(buffer, "PNG")
+        row = gui.Row("x.png", "x.png", False, store.size())
+        box = gui.Preview(self.window, row, store.data(), True)
+        self.assertIn("1,600", box.note.text())
+        self.assertLessEqual(box.body.pixmap().width(), 720)
+        for data, picture in ((b"broken", True), (b"\0\1\2", False)):
+            box = gui.Preview(self.window, row, data, picture)
+            self.assertIn("no preview", box.body.text())
+
+    def test_recent_archives(self):
+        page = self.opened()
+        self.assertEqual(self.window.recent(), [page.listing.path])
+        again = gui.Window(self.window.settings)
+        self.assertEqual(again.archive.recent.count(), 2)
+        again.close()
+
     def test_callbacks_run_in_the_window_thread(self):
         seen = []
 

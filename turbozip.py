@@ -19,11 +19,17 @@ How it is fast
   * Files that are already compressed (jpg, mp4, zip...) are stored as they are.
 
 The result is a standard .zip (Zip64 when needed) that Windows Explorer, macOS,
-7-Zip and unzip can open. Only the standard library is needed (Python 3.9+).
+7-Zip and unzip can open. Only the standard library is needed (Python 3.9+);
+passwords also need the "cryptography" package.
 """
 from __future__ import annotations
 
 import argparse
+import fnmatch
+import getpass
+import hashlib
+import hmac
+import io
 import multiprocessing
 import os
 import re
@@ -36,11 +42,12 @@ import threading
 import time
 import zipfile
 import zlib
+from array import array
 from collections import deque
 from concurrent.futures import (FIRST_COMPLETED, ProcessPoolExecutor,
                                 ThreadPoolExecutor, wait)
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 STORED, DEFLATED = 0, 8
 CHUNK = 1 << 20               # piece size for large files
@@ -61,12 +68,91 @@ ALREADY_COMPRESSED = frozenset("""
 """.split())
 
 
+# Files that systems and programs create by themselves and nobody misses.
+JUNK = (".DS_Store", "._*", "__MACOSX", "Thumbs.db", "ehthumbs.db", "desktop.ini",
+        "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache",
+        "*.tmp", "*.swp", "~$*")
+
+
 class TurboZipError(Exception):
     """A problem worth showing to the user as a plain message."""
 
 
 class Cancelled(TurboZipError):
     pass
+
+
+class PasswordError(TurboZipError):
+    """A password is needed, or the given one is wrong."""
+
+
+# --------------------------------------------------------------------------
+# Passwords: the AES-256 format of WinZip, also used by 7-Zip and WinRAR.
+# --------------------------------------------------------------------------
+AES_METHOD = 99
+AES_EXTRA = 0x9901
+AES_OVERHEAD = 16 + 2 + 10    # salt, password check, authentication code
+
+
+def passwords_available():
+    try:
+        import cryptography.hazmat.primitives.ciphers  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+class AesStream:
+    """Encrypts or decrypts one file and authenticates the encrypted bytes."""
+
+    def __init__(self, password, salt):
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        except ImportError:
+            raise TurboZipError("Passwords need one more package. Install it with: "
+                                "pip install cryptography") from None
+        size = len(salt) * 2                  # 8, 12 or 16 bytes: AES-128/192/256
+        keys = hashlib.pbkdf2_hmac("sha1", password.encode("utf-8"), salt, 1000,
+                                   2 * size + 2)
+        self.check = keys[-2:]
+        self.cipher = Cipher(algorithms.AES(keys[:size]), modes.ECB()).encryptor()
+        self.mac = hmac.new(keys[size:2 * size], digestmod="sha1")
+        self.block, self.spare = 1, b""
+
+    def crypt(self, data):
+        # The format counts blocks in little-endian order, which ready-made CTR
+        # modes do not offer, so the key stream is made from encrypted counters.
+        size = len(data)
+        count = (size - len(self.spare) + 15) // 16
+        stream = self.spare
+        if count > 0:
+            counters = array("Q", bytes(16 * count))
+            counters[::2] = array("Q", range(self.block, self.block + count))
+            if sys.byteorder == "big":
+                counters.byteswap()
+            stream += self.cipher.update(counters.tobytes())
+            self.block += count
+        self.spare = stream[size:]
+        return (int.from_bytes(data, "little") ^ int.from_bytes(stream[:size], "little")
+                ).to_bytes(size, "little")
+
+    def encrypt(self, data):
+        data = self.crypt(data)
+        self.mac.update(data)
+        return data
+
+    def decrypt(self, data):
+        self.mac.update(data)
+        return self.crypt(data)
+
+    def code(self):
+        return self.mac.digest()[:10]
+
+
+def encrypt_whole(data, password):
+    salt = os.urandom(16)
+    stream = AesStream(password, salt)
+    return b"".join((salt, stream.check, stream.encrypt(data), stream.code()))
 
 
 # --------------------------------------------------------------------------
@@ -134,17 +220,27 @@ def encode_name(name):
     return raw, flag
 
 
-def local_header(raw, flag, method, when, crc, csize, size, zip64=False):
-    extra = b""
+def aes_fields(flag, method):
+    """Header changes that mark an entry as AES-256 encrypted (version AE-2)."""
+    return flag | 1, AES_METHOD, struct.pack("<HHH2sBH", AES_EXTRA, 7, 2, b"AE", 3,
+                                             method)
+
+
+def local_header(raw, flag, method, when, crc, csize, size, zip64=False, aes=False):
+    extra, version = b"", 45 if zip64 else 20
     if zip64:
         extra = struct.pack("<HHQQ", 1, 16, size, csize)
         size = csize = ZIP64_LIMIT
-    return struct.pack("<IHHHHHIIIHH", 0x04034B50, 45 if zip64 else 20, flag,
+    if aes:                                   # the plain checksum is left out
+        flag, method, mark = aes_fields(flag, method)
+        extra, version, crc = extra + mark, 51, 0
+    return struct.pack("<IHHHHHIIIHH", 0x04034B50, version, flag,
                        method, when[0], when[1], crc, csize, size,
                        len(raw), len(extra)) + raw + extra
 
 
-def central_record(raw, flag, method, when, crc, csize, size, mode, offset):
+def central_record(raw, flag, method, when, crc, csize, size, mode, offset,
+                   aes=False):
     big = b""
     if size >= ZIP64_FILE:
         big += struct.pack("<QQ", size, csize)
@@ -155,6 +251,9 @@ def central_record(raw, flag, method, when, crc, csize, size, mode, offset):
     extra = struct.pack("<HH", 1, len(big)) + big if big else b""
     attributes = (mode & 0xFFFF) << 16 | (0x10 if stat.S_ISDIR(mode) else 0)
     version = 45 if big else 20
+    if aes:
+        flag, method, mark = aes_fields(flag, method)
+        extra, version, crc = extra + mark, 51, 0
     return struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 3 << 8 | version,
                        version, flag, method, when[0], when[1], crc, csize,
                        size, len(raw), len(extra), 0, 0, 0, attributes,
@@ -183,8 +282,42 @@ class Entry:
         self.size, self.mtime, self.mode = info.st_size, info.st_mtime, info.st_mode
 
 
-def scan(sources, ignore=()):
-    """Return (files, empty_folders, skipped) for the given files and folders."""
+def name_filter(patterns, hidden=True):
+    """Return a function telling whether a file or folder should be left out.
+
+    A pattern such as *.log or node_modules is compared with names; one with a
+    slash, such as docs/*.pdf, with the path inside the archive.
+    """
+    names, paths = [], []
+    for pattern in patterns:
+        pattern = pattern.strip().replace("\\", "/").strip("/").casefold()
+        if pattern:
+            (paths if "/" in pattern else names).append(fnmatch.translate(pattern))
+    match_name = re.compile("|".join(names)).match if names else None
+    match_path = re.compile("|".join(paths)).match if paths else None
+
+    def leave_out(name, prefix, info):
+        if not hidden and (name.startswith(".")
+                           or getattr(info, "st_file_attributes", 0) & 2):
+            return True
+        name = name.casefold()
+        if match_name and match_name(name):
+            return True
+        if match_path:
+            path = prefix.casefold() + name   # with and without the top folder
+            return bool(match_path(path) or match_path(path.partition("/")[2]))
+        return False
+
+    return leave_out
+
+
+def scan(sources, ignore=(), exclude=(), hidden=True):
+    """Return (files, empty_folders, skipped) for the given files and folders.
+
+    `exclude` holds patterns to leave out; hidden=False leaves out hidden items.
+    The sources themselves are always included.
+    """
+    leave_out = name_filter(exclude, hidden) if exclude or not hidden else None
     files, folders, skipped, roots = [], [], [], set()
     ignore = {os.path.normcase(os.path.realpath(p)) for p in ignore}
     ignored_names = {os.path.basename(p) for p in ignore}
@@ -221,6 +354,16 @@ def scan(sources, ignore=()):
             except OSError as error:
                 skipped.append((folder, error.strerror or str(error)))
                 continue
+            if leave_out:
+                kept = []
+                for child in children:
+                    try:
+                        info_ = child.stat(follow_symlinks=False)
+                    except OSError:
+                        info_ = None          # reported below
+                    if not leave_out(child.name, prefix, info_):
+                        kept.append(child)
+                children = kept
             if not children and prefix:
                 folders.append(Entry(folder, prefix, info))
             for child in children:
@@ -330,7 +473,7 @@ def read_file(path, size):
         os.close(fd)
 
 
-def compress_batch(files, level):
+def compress_batch(files, level, password=None):
     """Worker: turn small files into one ready-to-write block of zip data."""
     block, records, skipped, position = [], [], [], 0
     for path, name, size, mtime, mode in files:
@@ -345,19 +488,21 @@ def compress_batch(files, level):
             packed = packer.compress(data) + packer.flush()
             if len(packed) < len(data):
                 method, body = DEFLATED, packed
+        if password:
+            body = encrypt_whole(body, password)
         raw, flag = encode_name(name)
         fields = (raw, flag, method, dos_datetime(mtime), zlib.crc32(data),
                   len(body), len(data))
-        header = local_header(*fields)
+        header = local_header(*fields, aes=bool(password))
         block += header, body
         records.append((*fields, mode, position))
         position += len(header) + len(body)
     return b"".join(block), records, skipped
 
 
-def compress_batch_to(archive, files, level, tail=None):
+def compress_batch_to(archive, files, level, password=None, tail=None):
     """Worker: compress a batch and write it to its own place in the archive."""
-    block, records, skipped = compress_batch(files, level)
+    block, records, skipped = compress_batch(files, level, password)
     if tail is None:
         tail = _shared_tail
     with tail.get_lock():                     # claim the next free space
@@ -366,7 +511,8 @@ def compress_batch_to(archive, files, level, tail=None):
     with open(archive, "r+b", buffering=0) as out:
         out.seek(start)
         write_all(out, block)
-    return (b"".join(central_record(*r[:-1], r[-1] + start) for r in records),
+    return (b"".join(central_record(*r[:-1], r[-1] + start, bool(password))
+                     for r in records),
             len(records), skipped)
 
 
@@ -417,9 +563,9 @@ def looks_incompressible(path, size):
 
 
 def compress_large_files(out, position, files, level, workers, report, cancel,
-                         skipped):
+                         skipped, password=None):
     """Write large files after `position`; return (records, new position)."""
-    records = []
+    records, aes = [], bool(password)
 
     def chunks():
         """Submit chunks file after file so all the workers stay busy."""
@@ -463,8 +609,14 @@ def compress_large_files(out, position, files, level, workers, report, cancel,
                     zip64 = entry.size >= ZIP64_FILE
                     start = position
                     header_size = len(local_header(raw, flag, 0, when, 0, 0, 0,
-                                                   zip64))
+                                                   zip64, aes))
                     position += header_size
+                    if aes:
+                        salt = os.urandom(16)
+                        cipher = AesStream(password, salt)
+                        out.seek(position)
+                        write_all(out, salt + cipher.check)
+                        position += len(salt) + 2
                 try:
                     if future is None:
                         raise info
@@ -474,6 +626,8 @@ def compress_large_files(out, position, files, level, workers, report, cancel,
                     failed, position = entry, start     # reuse the space
                     report(entry.size - (csize and done_bytes), 1)
                     continue
+                if aes:
+                    piece = cipher.encrypt(piece)
                 out.seek(position)
                 write_all(out, piece)
                 position += len(piece)
@@ -483,10 +637,14 @@ def compress_large_files(out, position, files, level, workers, report, cancel,
                 method, last = info
                 report(length, 1 if last else 0)
                 if last:
+                    if aes:
+                        write_all(out, cipher.code())
+                        position += 10
+                        csize += AES_OVERHEAD
                     fields = (raw, flag, method, when, crc, csize, entry.size)
                     out.seek(start)
-                    write_all(out, local_header(*fields, zip64))
-                    records.append(central_record(*fields, entry.mode, start))
+                    write_all(out, local_header(*fields, zip64, aes))
+                    records.append(central_record(*fields, entry.mode, start, aes))
         finally:
             for _, future, _ in queue:
                 if future:
@@ -500,8 +658,11 @@ class Result:
 
 
 def compress(sources, output, level=6, workers=None, overwrite=False,
-             progress=None, cancel=None):
+             progress=None, cancel=None, password=None, exclude=(), hidden=True):
     """Create a zip from files and folders.
+
+    password encrypts the contents with AES-256 (file names stay readable).
+    exclude and hidden leave items out, see scan().
 
     progress(done_bytes, total_bytes, done_files, total_files) is called while
     working; setting the `cancel` threading.Event stops the job.
@@ -517,12 +678,14 @@ def compress(sources, output, level=6, workers=None, overwrite=False,
         raise TurboZipError(f"Already exists: {output}")
     if any(os.path.realpath(s) == os.path.realpath(output) for s in sources):
         raise TurboZipError("The output cannot replace one of the inputs.")
+    if password:
+        AesStream(password, bytes(16))        # stops here if it cannot work
     os.makedirs(os.path.dirname(output), exist_ok=True)
     handle, partial = tempfile.mkstemp(".part", "." + os.path.basename(output)[:80],
                                        os.path.dirname(output))
     try:
         with os.fdopen(handle, "r+b", buffering=0) as out:
-            files, folders, skipped = scan(sources, (output, partial))
+            files, folders, skipped = scan(sources, (output, partial), exclude, hidden)
             small = [f for f in files if f.size < LARGE_FILE]
             large = [f for f in files if f.size >= LARGE_FILE]
             total = sum(f.size for f in files)
@@ -546,7 +709,7 @@ def compress(sources, output, level=6, workers=None, overwrite=False,
                 count += 1
 
             jobs = [(partial, [(f.path, f.name, f.size, f.mtime, f.mode)
-                               for f in batch], level)
+                               for f in batch], level, password)
                     for batch in make_batches(small, lambda f: f.size)]
             blocks = [b""] * len(jobs)
             if jobs:
@@ -566,7 +729,8 @@ def compress(sources, output, level=6, workers=None, overwrite=False,
 
             if large:
                 records, position = compress_large_files(
-                    out, position, large, level, workers, report, cancel, skipped)
+                    out, position, large, level, workers, report, cancel, skipped,
+                    password)
                 directory += records
                 count += len(records)
 
@@ -610,47 +774,137 @@ def safe_parts(name):
     return parts
 
 
-def unpack_batch(archive, items):
-    """Worker: unpack entries (or only check them when the target is None)."""
-    with open(archive, "rb") as source:
-        for name, target, offset, method, crc, csize, size, mode, mtime in items:
-            source.seek(offset)
-            header = source.read(30)
-            if len(header) < 30 or header[:4] != b"PK\3\4":
-                raise TurboZipError(f"Damaged archive entry: {name}")
-            name_size, extra_size = struct.unpack("<HH", header[26:30])
-            source.seek(name_size + extra_size, 1)
-            out = open(target, "wb") if target else None
-            try:
-                unpack_entry(source, out, name, method, crc, csize, size)
-            except (zlib.error, TurboZipError) as error:
-                if out:
-                    out.close()
-                    os.unlink(target)
-                    out = None
-                raise TurboZipError(f"Damaged file in archive: {name} ({error})"
-                                    ) from None
-            finally:
-                if out:
-                    out.close()
-            if target:
+class Item:
+    """One archive entry on its way to being unpacked."""
+    __slots__ = ("name", "target", "offset", "method", "crc", "csize", "size", "mode",
+                 "mtime", "aes", "legacy")
+
+    def __init__(self, info, target=None):
+        self.name, self.target, self.offset = info.filename, target, info.header_offset
+        self.method, self.crc, self.csize = info.compress_type, info.CRC, info.compress_size
+        self.size, self.mode = info.file_size, info.external_attr >> 16
+        self.aes = 0                          # length of the salt, if encrypted
+        try:
+            self.mtime = time.mktime((*info.date_time, 0, 0, -1))
+        except (OverflowError, ValueError):
+            self.mtime = 315532800
+        if self.method == AES_METHOD:
+            self.read_aes(info.extra)
+        # Old passwords and rare compression methods go through Python's zipfile.
+        self.legacy = bool(info.flag_bits & 1 and not self.aes
+                           or self.method not in (STORED, DEFLATED))
+
+    def read_aes(self, extra):
+        while len(extra) >= 4:
+            kind, size = struct.unpack("<HH", extra[:4])
+            if kind == AES_EXTRA and size >= 7 and len(extra) >= 11:
+                version, _, strength, self.method = struct.unpack("<H2sBH", extra[4:11])
+                if strength in (1, 2, 3):
+                    self.aes = 4 + 4 * strength
+                    if version == 2:
+                        self.crc = None       # AE-2 has only the authentication code
+                return
+            extra = extra[4 + size:]
+
+
+def unpack_batch(archive, items, password=None):
+    """Worker: unpack entries (or only check them when they have no target)."""
+    legacy = None
+    try:
+        with open(archive, "rb") as source:
+            for item in items:
+                if item.legacy and legacy is None:
+                    legacy = zipfile.ZipFile(archive)
+                    infos = {i.header_offset: i for i in legacy.infolist()}
+                out = open(item.target, "wb") if item.target else None
                 try:
-                    if os.name == "posix" and mode & 0o777:
-                        os.chmod(target, mode & 0o777)
-                    os.utime(target, (mtime, mtime))
-                except OSError:
-                    pass                      # some drives do not support this
-    return sum(item[6] for item in items)
+                    if item.legacy:
+                        unpack_legacy(legacy, infos[item.offset], out, password)
+                    else:
+                        unpack_entry(source, out, item, password)
+                except BaseException:
+                    if out:
+                        out.close()
+                        os.unlink(item.target)
+                    raise
+                if out:
+                    out.close()
+                    try:
+                        if os.name == "posix" and item.mode & 0o777:
+                            os.chmod(item.target, item.mode & 0o777)
+                        os.utime(item.target, (item.mtime, item.mtime))
+                    except OSError:
+                        pass                  # some drives do not support this
+    finally:
+        if legacy:
+            legacy.close()
+    return sum(item.size for item in items)
 
 
-def unpack_entry(source, out, name, method, crc, csize, size):
-    unpacker = zlib.decompressobj(-15) if method == DEFLATED else None
+def unpack_legacy(opened, info, out, password):
+    try:
+        with opened.open(info, pwd=password.encode("utf-8") if password else None) as data:
+            piece = data.read(CHUNK)
+            while piece:
+                if out:
+                    out.write(piece)
+                piece = data.read(CHUNK)
+    except NotImplementedError:
+        raise TurboZipError(f"Unsupported kind of zip entry: {info.filename}") from None
+    except RuntimeError as error:             # how zipfile reports passwords
+        if "password" in str(error).lower():
+            raise PasswordError("The password is not correct.") from None
+        raise
+    except (zipfile.BadZipFile, zlib.error, EOFError) as error:
+        raise TurboZipError(f"Damaged file in archive: {info.filename} ({error})"
+                            ) from None
+
+
+def unpack_entry(source, out, item, password=None):
+    try:
+        unpack_data(source, out, item, password)
+    except PasswordError:
+        raise
+    except (zlib.error, TurboZipError) as error:
+        raise TurboZipError(f"Damaged file in archive: {item.name} ({error})") from None
+
+
+def start_aes(source, item, password):
+    """Read the start of an encrypted entry and check the password."""
+    if not password:
+        raise PasswordError("This archive needs a password.")
+    salt, check = source.read(item.aes), source.read(2)
+    if len(salt) + len(check) < item.aes + 2:
+        raise TurboZipError("unexpected end of archive")
+    stream = AesStream(password, salt)
+    if stream.check != check:
+        raise PasswordError("The password is not correct.")
+    return stream
+
+
+def seek_data(source, item):
+    source.seek(item.offset)
+    header = source.read(30)
+    if len(header) < 30 or header[:4] != b"PK\3\4":
+        raise TurboZipError("bad entry header")
+    source.seek(sum(struct.unpack("<HH", header[26:30])), 1)
+
+
+def unpack_data(source, out, item, password):
+    seek_data(source, item)
+    csize, size, aes = item.csize, item.size, None
+    if item.aes:
+        aes = start_aes(source, item, password)
+        csize -= item.aes + 12
+    unpacker = zlib.decompressobj(-15) if item.method == DEFLATED else None
     left, produced, check = csize, 0, 0
     while left:
         data = source.read(min(left, CHUNK))
         if not data:
             raise TurboZipError("unexpected end of archive")
         left -= len(data)
+        if aes:
+            data = aes.decrypt(data)
         while data:
             if unpacker:
                 piece = unpacker.decompress(data, 4 * CHUNK)
@@ -672,7 +926,9 @@ def unpack_entry(source, out, name, method, crc, csize, size):
         check = zlib.crc32(piece, check)
         if out:
             out.write(piece)
-    if produced != size or check != crc:
+    if aes and not hmac.compare_digest(source.read(10), aes.code()):
+        raise TurboZipError("authentication failed")
+    if produced != size or item.crc is not None and check != item.crc:
         raise TurboZipError("checksum mismatch")
 
 
@@ -689,8 +945,72 @@ def is_selected(name, only):
     return False
 
 
+def read_directory(archive):
+    try:
+        with zipfile.ZipFile(archive) as opened:
+            return opened.infolist()
+    except (zipfile.BadZipFile, NotImplementedError):
+        raise TurboZipError("This file is not a zip archive, or it is damaged."
+                            ) from None
+    except OSError as error:
+        raise TurboZipError(f"Cannot open {archive}: {error.strerror}") from None
+
+
+def check_password(archive, infos, password):
+    """Raise PasswordError early, before anything has been written."""
+    locked = next((i for i in infos if i.flag_bits & 1 and not i.is_dir()), None)
+    if locked is None:
+        return
+    if not password:
+        raise PasswordError("This archive needs a password.")
+    item = Item(locked)
+    if item.legacy:
+        with zipfile.ZipFile(archive) as opened:
+            try:
+                opened.open(locked, pwd=password.encode("utf-8")).close()
+            except NotImplementedError:
+                raise TurboZipError("This kind of encryption is not supported."
+                                    ) from None
+            except RuntimeError:
+                raise PasswordError("The password is not correct.") from None
+    else:
+        with open(archive, "rb") as source:
+            seek_data(source, item)
+            start_aes(source, item, password)
+
+
+class _Enough(Exception):
+    pass
+
+
+class _Limited(io.BytesIO):
+    limit = 0
+
+    def write(self, data):
+        super().write(data)
+        if self.tell() >= self.limit:
+            raise _Enough
+
+
+def read_member(archive, info, limit, password=None):
+    """Return up to `limit` bytes of one file in an archive, for previews."""
+    check_password(archive, [info], password)
+    out, item = _Limited(), Item(info)
+    out.limit = limit
+    try:
+        if item.legacy:
+            with zipfile.ZipFile(archive) as opened:
+                unpack_legacy(opened, info, out, password)
+        else:
+            with open(archive, "rb") as source:
+                unpack_entry(source, out, item, password)
+    except _Enough:
+        pass
+    return out.getvalue()[:limit]
+
+
 def extract(archive, destination=None, workers=None, overwrite=False,
-            progress=None, cancel=None, only=None):
+            progress=None, cancel=None, only=None, password=None):
     """Extract an archive, or only verify it when destination is None.
 
     `only` limits the job to some names; a name ending in "/" is a whole folder.
@@ -698,14 +1018,13 @@ def extract(archive, destination=None, workers=None, overwrite=False,
     began = time.perf_counter()
     archive = os.path.abspath(archive)
     workers = workers or cpu_count()
-    try:
-        with zipfile.ZipFile(archive) as opened:
-            infos = opened.infolist()
-    except (zipfile.BadZipFile, NotImplementedError) as error:
-        raise TurboZipError(f"Not a usable zip file: {error}") from None
-    except OSError as error:
-        raise TurboZipError(f"Cannot open {archive}: {error.strerror}") from None
-
+    infos = read_directory(archive)
+    if only is not None:
+        only = set(only)
+        infos = [i for i in infos if is_selected(i.filename, only)]
+        if not infos:
+            raise TurboZipError("None of the selected items are in the archive.")
+    check_password(archive, infos, password)
     items, folders, skipped = {}, set(), []
     if destination is not None:
         destination = os.path.abspath(destination)
@@ -713,15 +1032,7 @@ def extract(archive, destination=None, workers=None, overwrite=False,
             if not os.path.isdir(destination) or os.listdir(destination):
                 raise TurboZipError(f"Already exists and is not empty: {destination}")
         folders.add(destination)
-    if only is not None:
-        only = set(only)
-        infos = [i for i in infos if is_selected(i.filename, only)]
-        if not infos:
-            raise TurboZipError("None of the selected items are in the archive.")
     for info in infos:
-        mode = info.external_attr >> 16
-        if info.flag_bits & 1:
-            raise TurboZipError("Password-protected archives are not supported.")
         if destination is not None:
             parts = safe_parts(info.filename)
             target = os.path.join(destination, *parts)
@@ -730,7 +1041,7 @@ def extract(archive, destination=None, workers=None, overwrite=False,
                 continue
             if not parts:
                 raise TurboZipError(f"Unsafe path in archive: {info.filename!r}")
-            if stat.S_ISLNK(mode):
+            if stat.S_ISLNK(info.external_attr >> 16):
                 skipped.append((info.filename, "symbolic link"))
                 continue
             folders.add(os.path.dirname(target))
@@ -738,17 +1049,9 @@ def extract(archive, destination=None, workers=None, overwrite=False,
             target = None
             if info.is_dir():
                 continue
-        if info.compress_type not in (STORED, DEFLATED):
-            raise TurboZipError(f"Unsupported compression method "
-                                f"{info.compress_type}: {info.filename}")
-        try:
-            mtime = time.mktime((*info.date_time, 0, 0, -1))
-        except (OverflowError, ValueError):
-            mtime = 315532800
         # Keyed by target, so two workers never write the same file.
-        items[os.path.normcase(target) if target else info.header_offset] = (
-            info.filename, target, info.header_offset, info.compress_type,
-            info.CRC, info.compress_size, info.file_size, mode, mtime)
+        items[os.path.normcase(target) if target else info.header_offset] = Item(
+            info, target)
     try:
         for folder in sorted(folders):
             os.makedirs(folder, exist_ok=True)
@@ -756,9 +1059,9 @@ def extract(archive, destination=None, workers=None, overwrite=False,
         raise TurboZipError(f"Cannot create {error.filename}: {error.strerror}"
                             ) from None
 
-    ordered = sorted(items.values(), key=lambda item: item[2])
-    total, done, count = sum(i[6] for i in ordered), 0, 0
-    jobs = [(archive, b) for b in make_batches(ordered, lambda i: i[6])]
+    ordered = sorted(items.values(), key=lambda item: item.offset)
+    total, done, count = sum(i.size for i in ordered), 0, 0
+    jobs = [(archive, b, password) for b in make_batches(ordered, lambda i: i.size)]
     if progress:
         progress(0, total, 0, len(ordered))
     with Pool(workers, len(ordered) > 1500) as pool:
@@ -836,6 +1139,8 @@ def command_line(arguments):
         sub = commands.add_parser(name, help=text)
         sub.add_argument("-j", "--jobs", type=int, default=None,
                          help="number of workers (default: all CPU cores)")
+        sub.add_argument("-p", "--password", action="store_true",
+                         help="ask for a password")
         return sub
 
     sub = command("compress", "create a .zip")
@@ -845,6 +1150,11 @@ def command_line(arguments):
                      metavar="0-9", help="0 store, 1 fastest, 6 default, 9 smallest")
     sub.add_argument("-f", "--force", action="store_true",
                      help="replace an existing archive")
+    sub.add_argument("-x", "--exclude", action="append", default=[], metavar="PATTERN",
+                     help="leave out matching names, e.g. '*.log' (repeatable)")
+    sub.add_argument("--skip-junk", action="store_true",
+                     help="leave out caches and files like .DS_Store and Thumbs.db")
+    sub.add_argument("--no-hidden", action="store_true", help="leave out hidden files")
     sub.add_argument("--verify", action="store_true",
                      help="check the archive after creating it")
     sub = command("extract", "extract a .zip")
@@ -860,24 +1170,48 @@ def command_line(arguments):
         parser.error("--jobs must be at least 1")
 
     bar = ConsoleProgress()
+
+    def unpack(archive, destination=None, force=False):
+        password = getpass.getpass("Password: ") if args.password else None
+        while True:
+            try:
+                return extract(archive, destination, args.jobs, force, bar,
+                               password=password)
+            except PasswordError as error:
+                if not sys.stdin.isatty():
+                    raise
+                print(error, file=sys.stderr)
+                password = getpass.getpass("Password (empty to stop): ")
+                if not password:
+                    raise
+
     try:
         if args.command == "compress":
+            password = None
+            if args.password:
+                password = getpass.getpass("New password: ")
+                if not password:
+                    raise TurboZipError("The password is empty.")
+                if getpass.getpass("Repeat it: ") != password:
+                    raise TurboZipError("The passwords are not the same.")
             result = compress(args.sources,
                               args.output or default_zip_name(args.sources[0]),
-                              args.level, args.jobs, args.force, bar)
+                              args.level, args.jobs, args.force, bar, None, password,
+                              args.exclude + (list(JUNK) if args.skip_junk else []),
+                              not args.no_hidden)
             bar.finish()
             print(summary(result, "Compressed"))
             if args.verify:
-                extract(result.path, None, args.jobs)
+                extract(result.path, None, args.jobs, password=password)
                 print("Verified: every file in the archive is intact.")
         elif args.command == "extract":
-            result = extract(args.archive,
-                             args.destination or os.path.splitext(args.archive)[0],
-                             args.jobs, args.force, bar)
+            result = unpack(args.archive,
+                            args.destination or os.path.splitext(args.archive)[0],
+                            args.force)
             bar.finish()
             print(summary(result, "Extracted"))
         else:
-            result = extract(args.archive, None, args.jobs, progress=bar)
+            result = unpack(args.archive)
             bar.finish()
             print(summary(result, "Tested OK:"))
         return 1 if result.skipped else 0

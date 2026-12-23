@@ -6,10 +6,11 @@ core, handles folders with tens of thousands of files, and creates standard
 
 ![Compressing files](docs/compress.png)
 ![Browsing an archive](docs/browse.png)
+![More options](docs/options.png)
 
 ## Use it
 
-**Desktop app:** install the one package it needs, then run `turbozip.py` (the Run
+**Desktop app:** install the two packages it uses, then run `turbozip.py` (the Run
 button in PyCharm works too).
 
 ```bash
@@ -18,7 +19,11 @@ python turbozip.py
 ```
 
 - Drop files or folders on the window to compress them, or drop a `.zip` to open it.
-- Browse and search an archive, and extract all of it or only what you select.
+- Browse and search an archive, preview text and pictures, and extract all of it or
+  only what you select.
+- *More options* holds the rest: password, files to leave out, processor use, a
+  separate `.zip` per item, and opening the folder when done. It shows how many
+  options are on, so nothing is active without you noticing.
 - Light and dark appearance, following the system unless you choose one.
 - Shortcuts: Ctrl+O open, Ctrl+N new, Ctrl+F search, Ctrl+Enter start.
 
@@ -33,6 +38,8 @@ python turbozip.py compress A B notes.txt -o out.zip -l 9 # smallest
 python turbozip.py compress MyFolder -l 1 --verify        # fastest, then checked
 python turbozip.py extract out.zip -d destination
 python turbozip.py test out.zip
+python turbozip.py compress MyFolder -p                   # asks for a password
+python turbozip.py compress MyFolder --skip-junk -x "*.log" -x node_modules
 ```
 
 **From Python:**
@@ -74,7 +81,12 @@ programs running. Your numbers will differ.
 ## Limits
 
 - Creates `.zip`, not `.7z`. The `.7z` format makes smaller files but is slower.
-- No passwords. Extraction supports stored and deflate entries.
+- Passwords use AES-256 (WinZip AE-2), which 7-Zip and WinRAR open but Windows
+  Explorer does not. File names stay readable. There is no way to recover a lost
+  password. Encrypting many small files is several times slower, because the format
+  derives a new key for every file.
+- Archives with older ZipCrypto passwords, or with bzip2 or LZMA compression, can be
+  extracted, but more slowly.
 - Links to folders, broken links and unreadable files are skipped and listed in a
   warning (the exit code is then 1). Links to files are stored as the file itself.
 
