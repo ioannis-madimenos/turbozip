@@ -54,7 +54,7 @@ if "ng" not in standard_zlib.ZLIB_RUNTIME_VERSION:
     except ImportError:
         pass
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 STORED, DEFLATED = 0, 8
 CHUNK = 1 << 20               # piece size for large files
@@ -318,11 +318,12 @@ def name_filter(patterns, hidden=True):
     return leave_out
 
 
-def scan(sources, ignore=(), exclude=(), hidden=True):
+def scan(sources, ignore=(), exclude=(), hidden=True, inside=False):
     """Return (files, empty_folders, skipped) for the given files and folders.
 
     `exclude` holds patterns to leave out; hidden=False leaves out hidden items.
-    The sources themselves are always included.
+    The sources themselves are always included. inside=True takes what is in the
+    source folders, without the folders themselves.
     """
     leave_out = name_filter(exclude, hidden) if exclude or not hidden else None
     files, folders, skipped, roots = [], [], [], set()
@@ -333,6 +334,11 @@ def scan(sources, ignore=(), exclude=(), hidden=True):
         return (os.path.normcase(os.path.basename(path)) in ignored_names
                 and os.path.normcase(os.path.realpath(path)) in ignore)
 
+    def claim(name):
+        if name in roots:
+            raise TurboZipError(f"Two items would have the same name: {name}")
+        roots.add(name)
+
     def add(path, name, info):
         if not stat.S_ISREG(info.st_mode):
             skipped.append((path, "not a regular file"))
@@ -342,16 +348,17 @@ def scan(sources, ignore=(), exclude=(), hidden=True):
     for source in sources:
         source = os.path.abspath(source)
         root = os.path.basename(source)
-        if root in roots:
-            raise TurboZipError(f"Two inputs have the same name: {root}")
-        roots.add(root)
         try:
             info = os.stat(source)
         except OSError as error:
             raise TurboZipError(f"Cannot open {source}: {error.strerror}") from None
         if not stat.S_ISDIR(info.st_mode):
+            claim(root)
             add(source, root, info)
             continue
+        cut = len(root) + 1 if inside and root else 0      # taken off every name
+        if not cut:
+            claim(root)
         pending = [(source, root + "/" if root else "", info)]
         while pending:
             folder, prefix, info = pending.pop()
@@ -371,8 +378,11 @@ def scan(sources, ignore=(), exclude=(), hidden=True):
                     if not leave_out(child.name, prefix, info_):
                         kept.append(child)
                 children = kept
-            if not children and prefix:
-                folders.append(Entry(folder, prefix, info))
+            if cut and folder == source:
+                for child in children:
+                    claim(child.name)
+            if not children and prefix[cut:]:
+                folders.append(Entry(folder, prefix[cut:], info))
             for child in children:
                 try:
                     if child.is_dir(follow_symlinks=False):
@@ -381,7 +391,7 @@ def scan(sources, ignore=(), exclude=(), hidden=True):
                     elif child.is_dir():
                         skipped.append((child.path, "link to a folder"))
                     else:
-                        add(child.path, prefix + child.name, child.stat())
+                        add(child.path, prefix[cut:] + child.name, child.stat())
                 except OSError as error:
                     skipped.append((child.path, error.strerror or str(error)))
     return files, folders, skipped
@@ -834,11 +844,12 @@ class Result:
 
 
 def compress(sources, output, level=6, workers=None, overwrite=False,
-             progress=None, cancel=None, password=None, exclude=(), hidden=True):
+             progress=None, cancel=None, password=None, exclude=(), hidden=True,
+             inside=False):
     """Create a zip from files and folders.
 
     password encrypts the contents with AES-256 (file names stay readable).
-    exclude and hidden leave items out, see scan().
+    exclude, hidden and inside choose what goes in, see scan().
 
     progress(done_bytes, total_bytes, done_files, total_files) is called while
     working; setting the `cancel` threading.Event stops the job.
@@ -861,7 +872,8 @@ def compress(sources, output, level=6, workers=None, overwrite=False,
                                        os.path.dirname(output))
     try:
         with os.fdopen(handle, "r+b", buffering=0) as out:
-            files, folders, skipped = scan(sources, (output, partial), exclude, hidden)
+            files, folders, skipped = scan(sources, (output, partial), exclude,
+                                           hidden, inside)
             small = [f for f in files if f.size < LARGE_FILE]
             large = [f for f in files if f.size >= LARGE_FILE]
             total = sum(f.size for f in files)
@@ -1189,11 +1201,13 @@ def read_member(archive, info, limit, password=None):
 
 
 def extract(archive, destination=None, workers=None, overwrite=False,
-            progress=None, cancel=None, only=None, password=None, strip=False):
+            progress=None, cancel=None, only=None, password=None, strip=False,
+            merge=False):
     """Extract an archive, or only verify it when destination is None.
 
     `only` limits the job to some names; a name ending in "/" is a whole folder.
     strip=True leaves out the top folder, for archives that hold just one.
+    merge=True allows a destination that has other files, but replaces none of them.
     """
     began = time.perf_counter()
     archive = os.path.abspath(archive)
@@ -1208,7 +1222,7 @@ def extract(archive, destination=None, workers=None, overwrite=False,
     items, folders, skipped = {}, set(), []
     if destination is not None:
         destination = os.path.abspath(destination)
-        if os.path.exists(destination) and not overwrite:
+        if os.path.exists(destination) and not overwrite and not merge:
             if not os.path.isdir(destination) or os.listdir(destination):
                 raise TurboZipError(f"Already exists and is not empty: {destination}")
         folders.add(destination)
@@ -1232,6 +1246,12 @@ def extract(archive, destination=None, workers=None, overwrite=False,
         # Keyed by target, so two workers never write the same file.
         items[os.path.normcase(target) if target else info.header_offset] = Item(
             info, target)
+    if merge and not overwrite and destination is not None:
+        taken = [item.target for item in items.values() if os.path.lexists(item.target)]
+        if taken:
+            raise TurboZipError(
+                f"Nothing was extracted, because {len(taken)} of these files already "
+                f"exist there, such as {os.path.relpath(taken[0], destination)}.")
     needed = sum(item.size for item in items.values())
     if destination is not None:
         existing = destination

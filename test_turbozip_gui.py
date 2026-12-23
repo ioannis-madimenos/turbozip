@@ -178,6 +178,39 @@ class AppTests(unittest.TestCase):
         page.reset_more()
         self.assertEqual(page.more.text(), "More options")
 
+    def test_without_the_top_folder(self):
+        page = self.set_up_items()
+        self.assertTrue(page.inside.isVisible())
+        page.inside.setChecked(True)
+        self.assertIn("Only what is inside", page.inside_hint.text())
+        page.go.click()
+        self.until(lambda: not self.window.busy())
+        path = os.path.join(self.tmp, "My files.zip")
+        self.assertEqual(sorted(zipfile.ZipFile(path).namelist()),
+                         ["a.txt", "sub/b.txt", "sub/deep/c & d.txt"])
+        out = os.path.join(self.tmp, "target")
+        os.mkdir(out)
+        self.window.open_archive(path)
+        archive = self.window.archive
+        self.until(lambda: archive.listing)
+        with mock.patch.object(gui.QFileDialog, "getExistingDirectory",
+                               return_value=out):
+            archive.pick_destination()
+        self.assertEqual(archive.destination, os.path.join(out, "My files"))
+        archive.wrap.setChecked(False)
+        self.assertEqual(archive.destination, out)
+        archive.go.click()
+        self.until(lambda: not self.window.busy())
+        self.assertEqual(sorted(os.listdir(out)), ["a.txt", "sub"])
+        archive.go.click()                    # again: nothing is replaced
+        self.until(lambda: not self.window.busy())
+        self.assertIn("already exist", self.window.job.detail.text())
+        archive.wrap.setChecked(True)
+        self.assertEqual(archive.destination, os.path.join(out, "My files"))
+        page.clear()
+        page.add([os.path.join(self.src, "a.txt")])
+        self.assertFalse(page.inside.isVisible())
+
     def test_separate_archives(self):
         page = self.set_up_items()
         page.add([os.path.join(self.src, "a.txt")])

@@ -695,6 +695,11 @@ class CompressPage(QWidget):
         row.addWidget(self.where, 1)
         row.addWidget(button("Change", self.pick_output, "", "Choose where to save"))
         column.addLayout(row)
+        self.inside = Switch("Leave out the top folder")
+        self.inside.toggled.connect(lambda _: self.refresh())
+        column.addWidget(self.inside)
+        self.inside_hint = label("", "small", True)
+        column.addWidget(self.inside_hint)
         column.addSpacing(12)
         column.addWidget(label("Compression", "heading"))
         self.level = Segments(("Fast", "Balanced", "Small", "None"), self.HINTS)
@@ -964,6 +969,15 @@ class CompressPage(QWidget):
         elif self.custom_name:
             self.name.setText(self.custom_name)
         self.where.show_path(self.folder)
+        folders = [os.path.basename(r.path) for r in rows if r.is_folder]
+        self.inside.setVisible(bool(folders))
+        self.inside_hint.setVisible(bool(folders))
+        if folders:
+            name = f"\u201c{folders[0]}\u201d" if len(folders) == 1 else "each folder"
+            self.inside_hint.setText(
+                f"Only what is inside {name} goes in the archive."
+                if self.inside.isChecked() else
+                f"The archive will contain {name} with everything in it.")
         self.show_more_title()
         self.look_ahead()
         self.go.setEnabled(bool(rows) and not self.window_.busy())
@@ -1025,6 +1039,7 @@ class CompressPage(QWidget):
             return
         level, workers = self.LEVELS[self.level.value()], self.workers()
         password, filters = self.password.text() or None, self.filters()
+        filters["inside"] = self.inside.isChecked()
         verify = self.verify.isChecked()
         all_size, all_files = (sum(getattr(r, name) or 0 for r in rows)
                                for name in ("size", "files"))
@@ -1096,6 +1111,7 @@ class ArchivePage(QWidget):
         super().__init__()
         self.window_, self.listing, self.here, self.loading = window, None, "", None
         self.destination, self.password, self.peek = "", None, None
+        self.parent_folder = ""
         page = QVBoxLayout(self)
         page.setContentsMargins(0, 0, 0, 0)
         frame = card()
@@ -1183,6 +1199,13 @@ class ArchivePage(QWidget):
         self.where = PathLabel()
         bottom.addWidget(self.where, 1)
         bottom.addWidget(button("Change", self.pick_destination))
+        self.wrap = Switch("New folder")
+        self.wrap.setChecked(True)
+        self.wrap.setToolTip("On: everything goes in a new folder of its own.\n"
+                             "Off: it goes straight into the chosen folder. Files "
+                             "already there are never replaced.")
+        self.wrap.toggled.connect(lambda _: self.aim())
+        bottom.addWidget(self.wrap)
         self.view_button = button("Preview", self.preview, "",
                                   "Look at the selected file without extracting it")
         bottom.addWidget(self.view_button)
@@ -1220,7 +1243,7 @@ class ArchivePage(QWidget):
             if self.loading is task:          # not replaced by a newer request
                 self.loading, self.listing, self.password = None, listing, None
                 self.window_.remember(path)
-                self.destination = self.new_folder(os.path.dirname(path))
+                self.aim(os.path.dirname(path))
                 self.title.show_path(os.path.basename(path))
                 root = listing.root
                 self.stats.setText(f"{plural(root.count, 'file')}, "
@@ -1388,20 +1411,29 @@ class ArchivePage(QWidget):
         task.failed.connect(fail)
         task.start()
 
+    def aim(self, parent=None):
+        """Extract into this folder: in a new folder there, or directly."""
+        self.parent_folder = parent or self.parent_folder
+        if self.listing:
+            self.destination = (self.new_folder(self.parent_folder)
+                                if self.wrap.isChecked() else self.parent_folder)
+        self.refresh()
+
     def pick_destination(self):
         folder = QFileDialog.getExistingDirectory(self, "Extract into",
                                                   self.start_folder())
         if folder:
-            self.destination = self.new_folder(folder)
-            self.refresh()
+            self.aim(folder)
 
     def start(self):
         if not self.listing or self.window_.busy() or not self.unlock():
             return
         password, workers = self.password, self.window_.compress.workers()
         archive, only = self.listing.path, [r.path for r in self.selected()] or None
-        # Something may have appeared there since the archive was opened.
-        self.destination = target = free_name(self.destination)
+        wrap = self.wrap.isChecked()
+        if wrap:              # something may have appeared there in the meantime
+            self.destination = free_name(self.destination)
+        target = self.destination
         listing = self.listing
 
         def finish(result):
@@ -1410,14 +1442,14 @@ class ArchivePage(QWidget):
                 f"{tz.human(result.size)} in {duration(result.seconds)}.", None,
                 result.path, result.skipped)
             if self.listing is listing:
-                self.destination = self.new_folder(os.path.dirname(target))
+                self.aim()
             self.refresh()
 
         self.window_.job.run(
             "Extracting", os.path.basename(archive),
             lambda task: tz.extract(archive, target, workers, False, task.report,
                                     task.cancel, only, password,
-                                    bool(listing.top)), finish,
+                                    wrap and bool(listing.top), not wrap), finish,
             "Files already extracted were kept.", self.retry(self.start))
 
     def start_test(self):
@@ -1753,6 +1785,8 @@ class Window(QWidget):
         self.compress.level.choose(level if 0 <= level < 4 else 1)
         for name, made in self.saved_switches():
             made.setChecked(self.settings.value(name, "false") in ("true", True))
+        self.archive.wrap.setChecked(
+            self.settings.value("new_folder", "true") in ("true", True))
         self.compress.exclude.setText(str(self.settings.value("exclude", "") or ""))
         self.archive.show_recent()
         self.mode = self.settings.value("look", "system")
@@ -1806,7 +1840,8 @@ class Window(QWidget):
     def saved_switches(self):
         page = self.compress
         return (("verify", page.verify), ("junk", page.junk),
-                ("no_hidden", page.no_hidden), ("open_after", page.open_after))
+                ("no_hidden", page.no_hidden), ("open_after", page.open_after),
+                ("inside", page.inside))
 
     def recent(self):
         saved = self.settings.value("recent") or []
@@ -1926,6 +1961,7 @@ class Window(QWidget):
         self.settings.setValue("level", self.compress.level.value())
         for name, made in self.saved_switches():
             self.settings.setValue(name, made.isChecked())
+        self.settings.setValue("new_folder", self.archive.wrap.isChecked())
         self.settings.setValue("exclude", self.compress.exclude.text())
         event.accept()
 

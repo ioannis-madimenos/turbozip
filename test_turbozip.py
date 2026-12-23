@@ -309,6 +309,37 @@ class TurboZipTests(unittest.TestCase):
         tz.extract(self.zip, out, strip=True)
         self.assertEqual(list(tree(out)), [os.path.join("a", "1.txt")])
 
+    def test_only_what_is_inside(self):
+        for name in ("one/a.txt", "one/deep/b.txt", "c.txt"):
+            self.put(name, b"x")
+        os.mkdir(os.path.join(self.src, "empty"))
+        self.put("big.bin", os.urandom(5 << 20))
+        tz.compress([self.src], self.zip, inside=True)
+        with zipfile.ZipFile(self.zip) as made:
+            self.assertIsNone(made.testzip())
+            self.assertEqual(sorted(made.namelist()), [
+                "big.bin", "c.txt", "empty/", "one/a.txt", "one/deep/b.txt"])
+        out = os.path.join(self.tmp, "there")
+        os.mkdir(out)
+        with open(os.path.join(out, "mine.txt"), "w") as f:
+            f.write("mine")
+        tz.extract(self.zip, out, merge=True)
+        self.assertEqual(sorted(os.listdir(out)),
+                         ["big.bin", "c.txt", "empty", "mine.txt", "one"])
+        os.remove(os.path.join(out, "big.bin"))
+        with self.assertRaisesRegex(tz.TurboZipError, "3 of these files already"):
+            tz.extract(self.zip, out, merge=True)
+        self.assertFalse(os.path.exists(os.path.join(out, "big.bin")))
+
+        other = os.path.join(self.tmp, "other")
+        os.mkdir(other)
+        with open(os.path.join(other, "c.txt"), "w") as f:
+            f.write("different")
+        with self.assertRaisesRegex(tz.TurboZipError, "same name: c.txt"):
+            tz.scan([self.src, other], inside=True)
+        self.assertEqual(len(tz.scan([self.src, other], exclude=["c.txt"],
+                                     inside=True)[0]), 3)
+
     def test_not_enough_space(self):
         self.put("a.txt", b"x" * 100)
         tz.compress([self.src], self.zip)

@@ -24,6 +24,9 @@ In PyCharm: open `turbozip.py` and press Run.
 - **Compress:** drop, paste or add files and folders, then press *Compress*.
 - **Open archives:** drop a `.zip` to browse, search, preview and extract all of it or
   only what you select.
+- **Leave out the top folder:** packs only what is inside a folder, without the folder
+  around it. When extracting, turn off *New folder* to put the files straight into the
+  folder you choose. Files already there are never replaced.
 - **More options:** password, files to leave out, processor use, a separate `.zip` per
   item, and opening the folder when done. It shows how many options are on.
 - Light and dark appearance, following the system unless you choose one.
