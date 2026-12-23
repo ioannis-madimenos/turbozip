@@ -270,6 +270,54 @@ class TurboZipTests(unittest.TestCase):
         self.assertEqual(tz.read_member(self.zip, info, 15), b"012345678901234")
         self.assertEqual(len(tz.read_member(self.zip, info, 1 << 30)), 1_000_000)
 
+    def test_hard_disk_mode(self):
+        self.sample()
+        for i in range(1600):                 # enough to use processes
+            self.put(f"many/{i}", b"x" * i)
+        with mock.patch.object(tz, "is_hard_disk", return_value=True):
+            self.round_trip()
+
+    def test_computer_details(self):
+        self.assertIn(tz.is_hard_disk(self.tmp), (True, False, None))
+        self.assertIsNone(tz.is_hard_disk("/proc/version"))
+        with mock.patch.object(tz, "cpu_count", return_value=16):
+            for memory, share, expected in ((64 << 30, 1, 16), (64 << 30, 0.5, 8),
+                                            (512 << 20, 1, 4), (10 << 20, 1, 1),
+                                            (None, 1, 16), (64 << 30, 0, 1)):
+                with mock.patch.object(tz, "free_memory", return_value=memory):
+                    self.assertEqual(tz.best_workers(share), expected)
+
+    def test_estimate_is_close(self):
+        self.sample()
+        files = tz.scan([self.src])[0]
+        for level in (0, 1, 6):
+            real = tz.compress([self.src], self.zip, level, overwrite=True).packed
+            self.assertAlmostEqual(tz.estimate(files, level) / real, 1, delta=0.1)
+        self.assertEqual(tz.estimate([], 6), 22)
+
+    def test_clutter(self):
+        for name in ("node_modules/a/node_modules/b.js", "node_modules/c.js", "x.js",
+                     ".venv/pyvenv.cfg", ".venv/lib/z.py", "venv/song.txt"):
+            self.put(name, b"12")
+        self.assertEqual(tz.find_clutter(tz.scan([self.src])[0]),
+                         {"node_modules": [2, 4], ".venv": [2, 4]})
+
+    def test_extract_without_the_top_folder(self):
+        self.put("a/1.txt", b"x")
+        tz.compress([self.src], self.zip)
+        out = os.path.join(self.tmp, "own")
+        tz.extract(self.zip, out, strip=True)
+        self.assertEqual(list(tree(out)), [os.path.join("a", "1.txt")])
+
+    def test_not_enough_space(self):
+        self.put("a.txt", b"x" * 100)
+        tz.compress([self.src], self.zip)
+        with mock.patch.object(tz.shutil, "disk_usage",
+                               return_value=mock.Mock(free=99)):
+            with self.assertRaisesRegex(tz.TurboZipError, "Not enough space"):
+                tz.extract(self.zip, os.path.join(self.tmp, "own"))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "own")))
+
     def test_damage_is_detected(self):
         self.put("a.txt", bytes(range(256)) * 300)
         tz.compress([self.src], self.zip)

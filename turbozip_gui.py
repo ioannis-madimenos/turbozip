@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -79,6 +80,7 @@ QLineEdit {{ background: {raised}; border: 1px solid {line}; border-radius: 8px;
     padding: 0 10px; min-height: 34px; selection-background-color: {accent};
     selection-color: {on_accent}; }}
 QLineEdit:focus {{ border: 2px solid {accent}; padding: 0 9px; }}
+#tip {{ background: {select}; border-radius: 10px; }}
 QScrollArea, #plain {{ background: transparent; border: none; }}
 #more {{ background: transparent; border: 2px solid transparent; text-align: left;
     padding: 0; color: {link}; font-weight: 600; }}
@@ -404,7 +406,7 @@ class Listing:
     def __init__(self, path):
         infos = tz.read_directory(path)
         self.locked = any(i.flag_bits & 1 for i in infos)
-        self.path = path
+        self.path, self.top = path, ""
         self.root = Row("", "", True)
         self.rows, self.children, self.files = {"": self.root}, {"": []}, []
         for info in infos:
@@ -424,6 +426,12 @@ class Listing:
                 if parent is self.root:
                     break
                 parent = self.rows[self.above(parent.path)]
+        first = self.children[""]
+        if len(first) == 1 and first[0].folder:
+            try:                              # the one folder that holds everything
+                self.top = "".join(tz.safe_parts(first[0].path))
+            except tz.TurboZipError:
+                pass
 
     @staticmethod
     def above(path):
@@ -544,11 +552,35 @@ class EmptyState(QWidget):
         self.image.setPixmap(pixmap(self.picture, theme["accent"], 60))
 
 
+class Tip(QFrame):
+    """A suggestion with one button that follows it and one that refuses it."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("tip")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(12, 8, 8, 8)
+        row.setSpacing(8)
+        self.text = label("", "", True)
+        row.addWidget(self.text, 1)
+        self.yes = button("Leave out", lambda: self.accept())
+        self.no = button("Keep", lambda: self.refuse())
+        row.addWidget(self.yes)
+        row.addWidget(self.no)
+        self.hide()
+
+    def offer(self, text, accept, refuse):
+        self.text.setText(text)
+        self.accept, self.refuse = accept, refuse
+        self.show()
+
+
 class SourceRow(QWidget):
     def __init__(self, path, remove):
         super().__init__()
         self.path, self.is_folder = path, os.path.isdir(path)
         self.files = self.size = self.counter = None
+        self.found, self.clutter = [], {}
         row = QHBoxLayout(self)
         row.setContentsMargins(10, 6, 6, 6)
         row.setSpacing(10)
@@ -611,7 +643,7 @@ class CompressPage(QWidget):
         inside.setContentsMargins(0, 0, 0, 0)
         top = QHBoxLayout()
         top.setSpacing(8)
-        self.total = label("", "heading")
+        self.total = label("", "heading", True)
         top.addWidget(self.total, 1)
         self.clear_button = button("Clear", self.clear)
         self.edit_buttons = [button("Add folder", self.pick_folder),
@@ -619,6 +651,8 @@ class CompressPage(QWidget):
         for made in self.edit_buttons:
             top.addWidget(made)
         inside.addLayout(top)
+        self.tip, self.keep = Tip(), set()
+        inside.addWidget(self.tip)
         self.list = QListWidget()
         self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
@@ -664,12 +698,15 @@ class CompressPage(QWidget):
         column.addSpacing(12)
         column.addWidget(label("Compression", "heading"))
         self.level = Segments(("Fast", "Balanced", "Small", "None"), self.HINTS)
-        self.level.changed.connect(lambda i: self.hint.setText(self.HINTS[i]))
+        self.level.changed.connect(
+            lambda i: (self.hint.setText(self.HINTS[i]), self.look_ahead()))
         column.addWidget(self.level)
         self.hint = label(self.HINTS[0], "small", True)
-        self.hint.setMinimumHeight(38)
-        self.hint.setAlignment(Qt.AlignTop)
         column.addWidget(self.hint)
+        self.guess = label("", "small", True)
+        column.addWidget(self.guess)
+        self.guess_key = self.guess_task = self.expected = None
+        column.addSpacing(4)
         self.verify = Switch("Check the archive afterwards")
         self.verify.setToolTip("Reads everything back and compares checksums")
         column.addWidget(self.verify)
@@ -722,6 +759,11 @@ class CompressPage(QWidget):
                               ("Fastest", "Leaves room for other programs",
                                "Slowest, for working in the background"))
         column.addWidget(self.cores)
+        self.machine = label("", "small", True)
+        self.machine.setToolTip("Found automatically. On a hard disk, files are read "
+                                "one at a time, because that is faster there.")
+        column.addWidget(self.machine)
+        self.cores.changed.connect(lambda _: self.show_machine())
         column.addSpacing(6)
         column.addWidget(label("Result", "heading"))
         self.separate = Switch("A separate .zip for each item")
@@ -743,9 +785,69 @@ class CompressPage(QWidget):
     def toggle_more(self):
         self.extra.setVisible(self.extra.isHidden())
         self.show_more_title()
+        self.show_machine()
         if not self.extra.isHidden():         # bring the new part into view
             QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(
                 self.more.y() - 8))
+
+    def show_machine(self):
+        slow = tz.is_hard_disk(self.folder)
+        disk = "" if slow is None else ", hard disk" if slow else ", SSD"
+        self.machine.setText(f"This computer: {plural(tz.cpu_count(), 'core')}{disk}. "
+                             f"Now using up to {self.workers()}.")
+
+    def look_ahead(self):
+        """Estimate the archive size and point out clutter, once files are counted."""
+        rows, level = self.rows(), self.LEVELS[self.level.value()]
+        if not rows or any(r.files is None for r in rows):
+            self.guess_key = self.guess_task = self.expected = None
+            self.guess.setText("")
+            self.tip.hide()
+            return
+        key = level, tuple(id(r.counter) for r in rows)
+        if key == self.guess_key:
+            return
+        self.guess_key, self.expected = key, None
+        self.show_tip()
+        files = [f for r in rows for f in r.found]
+        size = sum(r.size for r in rows)
+        task = self.guess_task = Task(lambda _: tz.estimate(files, level))
+
+        def finish(guess):
+            if self.guess_task is not task:
+                return
+            self.expected = guess
+            text = f"Estimated size: about {tz.human(guess)}."
+            if level and size > 10 << 20 and guess > 0.97 * size:
+                text += (" These files are already compressed, so they will hardly "
+                         "get smaller.")
+            self.guess.setText(text if size else "")
+
+        task.done.connect(finish)
+        task.start()
+
+    def show_tip(self):
+        clutter = {}
+        for row in self.rows():
+            for name, (files, size) in row.clutter.items():
+                if name not in self.keep:
+                    old = clutter.get(name, (0, 0))
+                    clutter[name] = old[0] + files, old[1] + size
+        files, size = (sum(c[k] for c in clutter.values()) for k in (0, 1))
+        if files < 100 and size < 1 << 20:
+            self.tip.hide()
+            return
+        names = sorted(clutter)
+
+        def leave_out():
+            self.exclude.setText(", ".join(self.patterns() + names))
+
+        def keep():
+            self.keep.update(names)
+            self.tip.hide()
+
+        self.tip.offer(f"{', '.join(names)}: {plural(files, 'file')}, {tz.human(size)} "
+                       "that developer tools can create again.", leave_out, keep)
 
     def show_more_title(self):
         active = sum((bool(self.password.text()), self.junk.isChecked(),
@@ -772,7 +874,7 @@ class CompressPage(QWidget):
                     hidden=not self.no_hidden.isChecked())
 
     def workers(self):
-        return max(1, int(tz.cpu_count() * self.CORES[self.cores.value()]))
+        return tz.best_workers(self.CORES[self.cores.value()])
 
     def count_all(self):
         for row in self.rows():
@@ -807,15 +909,21 @@ class CompressPage(QWidget):
 
     def count(self, row):
         path, filters = row.path, self.filters()
-        task = row.counter = Task(lambda _: tz.scan([path], **filters))
+
+        def look(_):
+            files = tz.scan([path], **filters)[0]
+            return files, tz.find_clutter(files)
+
+        task = row.counter = Task(look)
         row.files = None
 
         def finish(found=None):
             self.counting.discard(task)
             if row not in self.rows() or row.counter is not task:
                 return                        # removed, or counted again since
-            row.files = len(found[0]) if found else 0
-            row.size = sum(f.size for f in found[0]) if found else 0
+            row.found, row.clutter = found or ([], {})
+            row.files = len(row.found)
+            row.size = sum(f.size for f in row.found)
             row.detail.setText(
                 "Cannot be read" if not found else tz.human(row.size)
                 + (f"\n{plural(row.files, 'file')}" if row.is_folder else ""))
@@ -857,6 +965,7 @@ class CompressPage(QWidget):
             self.name.setText(self.custom_name)
         self.where.show_path(self.folder)
         self.show_more_title()
+        self.look_ahead()
         self.go.setEnabled(bool(rows) and not self.window_.busy())
 
     def suggest(self, rows):
@@ -904,6 +1013,16 @@ class CompressPage(QWidget):
                     "A file with this name already exists in that folder.", "Replace"):
                 return
             plans = [([r.path for r in rows], output)]
+        try:
+            free = shutil.disk_usage(folder).free
+        except OSError:
+            free = None
+        if free is not None and self.expected and self.expected > free and not \
+                self.window_.confirm(
+                    "There may not be enough space",
+                    f"The archive needs about {tz.human(self.expected)}, and "
+                    f"{tz.human(free)} is free in that folder.", "Try anyway"):
+            return
         level, workers = self.LEVELS[self.level.value()], self.workers()
         password, filters = self.password.text() or None, self.filters()
         verify = self.verify.isChecked()
@@ -1101,7 +1220,7 @@ class ArchivePage(QWidget):
             if self.loading is task:          # not replaced by a newer request
                 self.loading, self.listing, self.password = None, listing, None
                 self.window_.remember(path)
-                self.destination = free_name(os.path.splitext(path)[0])
+                self.destination = self.new_folder(os.path.dirname(path))
                 self.title.show_path(os.path.basename(path))
                 root = listing.root
                 self.stats.setText(f"{plural(root.count, 'file')}, "
@@ -1205,6 +1324,15 @@ class ArchivePage(QWidget):
         self.view_button.setEnabled(bool(picked) and not picked[0].folder)
         self.test.setEnabled(idle)
 
+    def new_folder(self, parent):
+        """A new folder to extract to, so that files never get mixed up.
+
+        If the archive holds a single folder, that one is used, instead of putting
+        it inside another folder of the same kind.
+        """
+        stem = os.path.splitext(os.path.basename(self.listing.path))[0]
+        return free_name(os.path.join(parent, self.listing.top or stem))
+
     def show_recent(self):
         while self.recent.count():
             old = self.recent.takeAt(0).widget()
@@ -1264,9 +1392,7 @@ class ArchivePage(QWidget):
         folder = QFileDialog.getExistingDirectory(self, "Extract into",
                                                   self.start_folder())
         if folder:
-            # A new folder inside the chosen one, so files never get mixed up.
-            name = os.path.splitext(os.path.basename(self.listing.path))[0]
-            self.destination = free_name(os.path.join(folder, name))
+            self.destination = self.new_folder(folder)
             self.refresh()
 
     def start(self):
@@ -1276,21 +1402,22 @@ class ArchivePage(QWidget):
         archive, only = self.listing.path, [r.path for r in self.selected()] or None
         # Something may have appeared there since the archive was opened.
         self.destination = target = free_name(self.destination)
+        listing = self.listing
 
         def finish(result):
             self.window_.job.show_done(
                 f"Extracted {plural(result.files, 'file')}",
                 f"{tz.human(result.size)} in {duration(result.seconds)}.", None,
                 result.path, result.skipped)
-            self.destination = free_name(os.path.join(
-                os.path.dirname(target),
-                os.path.splitext(os.path.basename(archive))[0]))
+            if self.listing is listing:
+                self.destination = self.new_folder(os.path.dirname(target))
             self.refresh()
 
         self.window_.job.run(
             "Extracting", os.path.basename(archive),
             lambda task: tz.extract(archive, target, workers, False, task.report,
-                                    task.cancel, only, password), finish,
+                                    task.cancel, only, password,
+                                    bool(listing.top)), finish,
             "Files already extracted were kept.", self.retry(self.start))
 
     def start_test(self):
@@ -1580,7 +1707,8 @@ class Window(QWidget):
         self.setAttribute(Qt.WA_StyledBackground)
         self.setWindowTitle("TurboZip")
         self.setMinimumSize(820, 560)
-        self.resize(980, 660)
+        space = QApplication.primaryScreen().availableGeometry()   # small old screens
+        self.resize(min(980, space.width()), min(660, space.height() - 40))
         self.setAcceptDrops(True)
         self.job = JobPanel(self)
         column = QVBoxLayout(self)
@@ -1633,7 +1761,7 @@ class Window(QWidget):
             self.restoreGeometry(size)
         for keys, action in (("Ctrl+O", self.archive.pick),
                              ("Ctrl+N", lambda: self.tabs.choose(0)),
-                             ("Ctrl+F", self.find),
+                             ("Ctrl+F", self.find), ("Ctrl+V", self.paste),
                              ("Ctrl+Return", lambda: self.pages.currentWidget().start()),
                              ("Ctrl+Enter", lambda: self.pages.currentWidget().start())):
             QShortcut(QKeySequence(keys), self).activated.connect(action)
@@ -1701,6 +1829,18 @@ class Window(QWidget):
     def open_archive(self, path):
         self.tabs.choose(1)
         self.archive.load(path)
+
+    def add(self, paths):
+        """Open a single .zip; anything else goes into a new archive."""
+        if len(paths) == 1 and paths[0].lower().endswith(".zip"):
+            self.open_archive(paths[0])
+        elif paths:
+            self.tabs.choose(0)
+            self.compress.add(paths)
+
+    def paste(self):
+        self.add([u.toLocalFile() for u in QApplication.clipboard().mimeData().urls()
+                  if u.isLocalFile()])
 
     def find(self):
         if self.archive.listing:
@@ -1797,7 +1937,11 @@ def can_run():
                    ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM")))
 
 
-def run():
+def run(paths=()):
+    """Open the app, with the given files if it was started with some."""
+    if not can_run():
+        print("TurboZip needs a desktop to open its window.", file=sys.stderr)
+        return 1
     if os.name == "nt":                       # own icon in the Windows taskbar
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TurboZip")
@@ -1807,6 +1951,7 @@ def run():
     app.setWindowIcon(app_icon())
     window = Window()
     window.show()
+    window.add([os.path.abspath(p) for p in paths if os.path.exists(p)])
     return app.exec()
 
 
@@ -1814,4 +1959,4 @@ if __name__ == "__main__":
     # Worker processes load the main file again: point them at the light engine
     # so that they do not each load the whole interface.
     __file__ = tz.__file__
-    sys.exit(run())
+    sys.exit(run(sys.argv[1:]))

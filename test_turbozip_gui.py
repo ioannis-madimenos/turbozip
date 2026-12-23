@@ -99,7 +99,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(page.go.text(), "Extract 1 item")
         page.go.click()
         self.until(lambda: not self.window.busy())
-        out = os.path.join(self.tmp, "My files (2)", "My files")
+        out = os.path.join(self.tmp, "My files (2)")    # not "My files/My files"
         self.assertEqual(os.listdir(out), ["sub"])
         self.assertTrue(os.path.exists(os.path.join(out, "sub", "deep", "c & d.txt")))
         page.search.setText("DEEP txt")
@@ -254,6 +254,69 @@ class AppTests(unittest.TestCase):
         again = gui.Window(self.window.settings)
         self.assertEqual(again.archive.recent.count(), 2)
         again.close()
+
+    def test_archives_without_a_single_folder_keep_their_layout(self):
+        for names, top in ((["a/x", "b/y"], ""), (["x"], ""), (["../x"], ""),
+                           (["/x"], ""), (["a/x", "a/b/y"], "a")):
+            path = os.path.join(self.tmp, "layout.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                for name in names:
+                    z.writestr(name, b"")
+            self.assertEqual(gui.Listing(path).top, top, names)
+
+    def test_estimate_and_space_warning(self):
+        page = self.set_up_items()
+        self.until(lambda: page.expected)
+        self.assertIn("Estimated size", page.guess.text())
+        with mock.patch.object(gui.shutil, "disk_usage",
+                               return_value=mock.Mock(free=1)), \
+                mock.patch.object(self.window, "confirm", return_value=False) as ask:
+            page.start()
+        self.assertIn("enough space", ask.call_args[0][0])
+        self.assertFalse(self.window.busy())
+        page.clear()
+        self.assertEqual(page.guess.text(), "")
+
+    def test_clutter_suggestion(self):
+        folder = os.path.join(self.src, "node_modules")
+        os.mkdir(folder)
+        for i in range(120):
+            with open(os.path.join(folder, f"{i}.js"), "w") as f:
+                f.write("x")
+        page = self.set_up_items()
+        self.assertFalse(page.tip.isHidden())
+        self.assertIn("node_modules: 120 files", page.tip.text.text())
+        page.tip.yes.click()
+        self.until(lambda: page.rows()[0].files == 3)
+        self.assertTrue(page.tip.isHidden())
+        page.exclude.clear()
+        self.until(lambda: page.rows()[0].files == 123)
+        page.tip.no.click()
+        self.assertTrue(page.tip.isHidden())
+        page.count_all()
+        self.until(lambda: page.rows()[0].files == 123)
+        self.assertTrue(page.tip.isHidden())
+
+    def test_paste_and_starting_with_files(self):
+        data = QMimeData()
+        data.setUrls([QUrl.fromLocalFile(self.src)])
+        self.app.clipboard().setMimeData(data)
+        self.addCleanup(self.app.clipboard().clear)    # before Python shuts down
+        self.window.paste()
+        self.assertEqual(len(self.window.compress.rows()), 1)
+        path = os.path.join(self.tmp, "x.zip")
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("a", b"")
+        self.window.add([path])
+        self.until(lambda: self.window.archive.listing)
+
+    def test_missing_packages_are_explained(self):
+        code = subprocess.run(
+            [sys.executable, "-c", "import sys; sys.modules['PySide6'] = None; "
+             "import turbozip; sys.exit(turbozip.main())"], capture_output=True,
+            text=True, cwd=os.path.dirname(os.path.abspath(tz.__file__)))
+        self.assertEqual(code.returncode, 1)
+        self.assertIn("pip install", code.stderr)
 
     def test_callbacks_run_in_the_window_thread(self):
         seen = []

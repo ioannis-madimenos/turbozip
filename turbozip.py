@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
-"""TurboZip - a fast, multi-core .zip compressor in a single Python file.
+"""TurboZip - a fast .zip app that adapts to the computer it runs on.
 
-Run it with no arguments (for example with the Run button in PyCharm) to get a
-window: the full app if turbozip_gui.py is next to this file and PySide6 is
-installed, otherwise a basic one. Or use it from a terminal:
-
-    python turbozip.py compress  MyFolder                 -> MyFolder.zip
-    python turbozip.py compress  A B notes.txt -o out.zip --level 9
-    python turbozip.py extract   out.zip -d destination
-    python turbozip.py test      out.zip
+Run this file (for example with the Run button in PyCharm) to open the app. This
+file is the engine and turbozip_gui.py is the window; keep them together.
 
 How it is fast
   * Small files are grouped into batches. Every worker reads, compresses and
@@ -16,23 +10,28 @@ How it is fast
     bottleneck.
   * Large files are cut into 1 MiB chunks compressed in parallel. Each chunk is
     primed with the previous 32 KiB, so the ratio stays close to normal deflate.
-  * Files that are already compressed (jpg, mp4, zip...) are stored as they are.
+  * Data that cannot shrink (jpg, mp4, encrypted...) is stored as it is.
+
+How it adapts
+  * The number of workers follows the processor and the free memory.
+  * On a spinning hard disk only one worker reads at a time, because jumping
+    between files is what makes those disks slow. SSDs are read in parallel.
+  * zlib-ng, which picks the best instructions of each processor (from SSE2 to
+    AVX-512 and ARM NEON), is used when Python or the zlib-ng package has it.
 
 The result is a standard .zip (Zip64 when needed) that Windows Explorer, macOS,
-7-Zip and unzip can open. Only the standard library is needed (Python 3.9+);
-passwords also need the "cryptography" package.
+7-Zip and unzip can open.
 """
 from __future__ import annotations
 
-import argparse
 import fnmatch
-import getpass
 import hashlib
 import hmac
 import io
 import multiprocessing
 import os
 import re
+import shutil
 import signal
 import stat
 import struct
@@ -41,13 +40,21 @@ import tempfile
 import threading
 import time
 import zipfile
-import zlib
+import zlib as standard_zlib
 from array import array
 from collections import deque
 from concurrent.futures import (FIRST_COMPLETED, ProcessPoolExecutor,
                                 ThreadPoolExecutor, wait)
+from contextlib import nullcontext
 
-__version__ = "1.1.0"
+zlib = standard_zlib
+if "ng" not in standard_zlib.ZLIB_RUNTIME_VERSION:
+    try:                                      # the same library, but much faster
+        from zlib_ng import zlib_ng as zlib
+    except ImportError:
+        pass
+
+__version__ = "2.0.0"
 
 STORED, DEFLATED = 0, 8
 CHUNK = 1 << 20               # piece size for large files
@@ -398,25 +405,183 @@ def make_batches(items, size_of):
 
 
 # --------------------------------------------------------------------------
+# Getting to know the computer. Each answer is None when it cannot be found out.
+# --------------------------------------------------------------------------
+WORKER_MEMORY = 64 << 20      # what one worker process may need
+
+
+def free_memory():
+    try:
+        if sys.platform.startswith("linux"):
+            with open("/proc/meminfo") as info:
+                for line in info:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) * 1024
+        elif os.name == "nt":
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("size", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                    (name, ctypes.c_ulonglong) for name in
+                    ("total", "free", "total_page", "free_page", "total_virtual",
+                     "free_virtual", "extended")]
+            status = Status()
+            status.size = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return status.free
+    except (OSError, ValueError, AttributeError, IndexError):
+        pass
+    return None
+
+
+def is_hard_disk(path):
+    """True for a spinning disk, False for an SSD or similar."""
+    try:
+        path = os.path.realpath(path)
+        if sys.platform.startswith("linux"):
+            return _linux_hard_disk(path)
+        if os.name == "nt":
+            return _windows_hard_disk(path)
+    except (OSError, ValueError, AttributeError, IndexError):
+        pass
+    return None
+
+
+def _linux_hard_disk(path):
+    best = device = ""
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+        for line in mounts:
+            before, _, after = line.partition(" - ")
+            place = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)),
+                           before.split()[4])
+            inside = path == place or path.startswith(place.rstrip("/") + "/")
+            if inside and len(place) >= len(best):
+                best, device = place, after.split()[1]
+    if not device.startswith("/dev/"):
+        return None                           # memory or network
+    node = os.path.realpath("/sys/class/block/"
+                            + os.path.basename(os.path.realpath(device)))
+    for folder in (node, os.path.dirname(node)):      # the disk or its partition
+        setting = os.path.join(folder, "queue", "rotational")
+        if os.path.exists(setting):
+            with open(setting) as value:
+                return value.read().strip() == "1"
+    return None
+
+
+def _windows_hard_disk(path):
+    import ctypes
+    from ctypes import wintypes
+    drive = os.path.splitdrive(path)[0]
+    if not re.fullmatch("[A-Za-z]:", drive):
+        return None
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                   wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                                   wintypes.HANDLE]
+    kernel.DeviceIoControl.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.CreateFileW("\\\\.\\" + drive, 0, 3, None, 3, 0, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        return None
+    try:                                      # asks: does seeking cost time?
+        question = ctypes.create_string_buffer(struct.pack("<III", 7, 0, 0), 12)
+        answer, size = ctypes.create_string_buffer(12), wintypes.DWORD()
+        if kernel.DeviceIoControl(handle, 0x2D1400, question, 12, answer, 12,
+                                  ctypes.byref(size), None) and size.value >= 9:
+            return answer.raw[8] != 0
+    finally:
+        kernel.CloseHandle(handle)
+    return None
+
+
+def best_workers(share=1.0):
+    """Workers for a share of the processor, within the free memory."""
+    count = max(1, int(cpu_count() * share))
+    memory = free_memory()
+    if memory is not None:
+        count = min(count, max(1, memory // 2 // WORKER_MEMORY))
+    return count
+
+
+# --------------------------------------------------------------------------
+# Looking ahead: what would an archive be like?
+# --------------------------------------------------------------------------
+# Folders that tools can create again, and that often hold most of the files.
+REBUILDABLE = frozenset(("node_modules", "__pycache__", ".venv", "venv", ".tox",
+                         ".gradle", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+                         ".next", ".parcel-cache"))
+
+
+def find_clutter(files):
+    """Return {folder name: [files, bytes]} for folders that can be recreated."""
+    found, environments = {}, set()
+    for entry in files:
+        for part in entry.name.split("/")[1:-1]:
+            if part in REBUILDABLE:
+                totals = found.setdefault(part, [0, 0])
+                totals[0] += 1
+                totals[1] += entry.size
+                if entry.name.endswith(part + "/pyvenv.cfg"):
+                    environments.add(part)
+                break
+    for name in ("venv", ".venv"):            # only if it really is one
+        if name not in environments:
+            found.pop(name, None)
+    return found
+
+
+def estimate(files, level, samples=64, piece=128 << 10):
+    """Guess the archive size by compressing samples spread over all the data."""
+    total = sum(f.size for f in files)
+    records = sum(76 + 2 * len(f.name) for f in files) + 22
+    if not total or not level:
+        return total + records
+    step, position, start, ratios = total / samples, total / samples / 2, 0, []
+    for entry in files:
+        end = start + entry.size
+        while position < end:
+            inside = int(position - start)
+            position += step
+            if is_precompressed(entry.name):
+                ratios.append(1.0)
+                continue
+            try:
+                with open(entry.path, "rb", buffering=0) as source:
+                    source.seek(max(0, min(inside, entry.size - piece)))
+                    data = source.read(piece)
+            except OSError:
+                continue
+            if data:
+                ratios.append(min(1.0, len(zlib.compress(data, level)) / len(data)))
+        start = end
+    return int(total * (sum(ratios) / len(ratios) if ratios else 1)) + records
+
+
+# --------------------------------------------------------------------------
 # Worker pools
 # --------------------------------------------------------------------------
 def cpu_count():
     return getattr(os, "process_cpu_count", os.cpu_count)() or 1
 
 
-_shared_tail = None           # in worker processes: where the archive ends so far
+# In worker processes: where the archive ends so far, and who may read the disk.
+_shared_tail = _shared_disk = None
 
 
-def _worker_start(tail):
-    global _shared_tail
-    _shared_tail = tail
+def _worker_start(tail, disk):
+    global _shared_tail, _shared_disk
+    _shared_tail, _shared_disk = tail, disk
     signal.signal(signal.SIGINT, signal.SIG_IGN)   # the parent handles Ctrl+C
 
 
 class Pool:
     """Processes for big jobs, threads when starting processes costs more."""
 
-    def __init__(self, workers, use_processes, tail=None):
+    def __init__(self, workers, use_processes, tail=None, disk=None):
         self.uses_processes = use_processes and workers > 1
         if self.uses_processes:
             methods = multiprocessing.get_all_start_methods()
@@ -425,7 +590,7 @@ class Pool:
                 "forkserver" if "forkserver" in methods else "spawn")
             self.executor = ProcessPoolExecutor(
                 min(workers, 61), mp_context=context, initializer=_worker_start,
-                initargs=(tail,))
+                initargs=(tail, disk))
         else:
             self.executor = ThreadPoolExecutor(workers)
 
@@ -473,17 +638,29 @@ def read_file(path, size):
         os.close(fd)
 
 
-def compress_batch(files, level, password=None):
+def seems_random(samples):
+    """True if quick tries show that compressing would be a waste of time."""
+    raw = packed = 0
+    for sample in samples:
+        raw += len(sample)
+        packed += len(zlib.compress(sample, 1))
+    return packed > raw * 0.98
+
+
+def compress_batch(files, level, password=None, disk=None):
     """Worker: turn small files into one ready-to-write block of zip data."""
-    block, records, skipped, position = [], [], [], 0
-    for path, name, size, mtime, mode in files:
-        try:
-            data = read_file(path, size)
-        except OSError as error:
-            skipped.append((path, error.strerror or str(error)))
-            continue
+    block, records, skipped, loaded, position = [], [], [], [], 0
+    with disk or nullcontext():               # a hard disk serves one at a time
+        for path, name, size, mtime, mode in files:
+            try:
+                loaded.append((name, mtime, mode, read_file(path, size)))
+            except OSError as error:
+                skipped.append((path, error.strerror or str(error)))
+    for name, mtime, mode, data in loaded:
         method, body = STORED, data
-        if level and data and not is_precompressed(name):
+        if level and data and not is_precompressed(name) and not (
+                len(data) > 128 << 10 and seems_random(
+                    data[len(data) * i // 4:][:4096] for i in range(4))):
             packer = zlib.compressobj(level, zlib.DEFLATED, -15)
             packed = packer.compress(data) + packer.flush()
             if len(packed) < len(data):
@@ -500,11 +677,11 @@ def compress_batch(files, level, password=None):
     return b"".join(block), records, skipped
 
 
-def compress_batch_to(archive, files, level, password=None, tail=None):
+def compress_batch_to(archive, files, level, password=None, tail=None, disk=None):
     """Worker: compress a batch and write it to its own place in the archive."""
-    block, records, skipped = compress_batch(files, level, password)
     if tail is None:
-        tail = _shared_tail
+        tail, disk = _shared_tail, _shared_disk
+    block, records, skipped = compress_batch(files, level, password, disk)
     with tail.get_lock():                     # claim the next free space
         start = tail.value
         tail.value += len(block)
@@ -522,9 +699,9 @@ def write_all(out, data):
         view = view[out.write(view):]
 
 
-def compress_chunk(path, offset, length, last, level):
+def compress_chunk(path, offset, length, last, level, disk=None):
     """Worker: compress one piece of a large file."""
-    with open(path, "rb", buffering=0) as source:
+    with disk or nullcontext(), open(path, "rb", buffering=0) as source:
         history = min(offset, WINDOW) if level else 0
         source.seek(offset - history)
         want, parts = history + length, []
@@ -552,18 +729,16 @@ def compress_chunk(path, offset, length, last, level):
 
 def looks_incompressible(path, size):
     """Try a few samples of a large file before spending time on all of it."""
-    raw = packed = 0
     with open(path, "rb", buffering=0) as source:
+        samples = []
         for part in range(4):
             source.seek((size - 65536) * part // 3)
-            sample = source.read(65536)
-            raw += len(sample)
-            packed += len(zlib.compress(sample, 1))
-    return packed > raw * 0.98
+            samples.append(source.read(65536))
+    return seems_random(samples)
 
 
 def compress_large_files(out, position, files, level, workers, report, cancel,
-                         skipped, password=None):
+                         skipped, password=None, disk=None):
     """Write large files after `position`; return (records, new position)."""
     records, aes = [], bool(password)
 
@@ -580,7 +755,8 @@ def compress_large_files(out, position, files, level, workers, report, cancel,
                 length = min(CHUNK, entry.size - offset)
                 last = offset + length == entry.size
                 yield entry, pool.submit(compress_chunk, entry.path, offset,
-                                         length, last, 0 if store else level), \
+                                         length, last, 0 if store else level,
+                                         disk), \
                     (STORED if store else DEFLATED, last)
 
     with ThreadPoolExecutor(workers) as pool:
@@ -669,7 +845,7 @@ def compress(sources, output, level=6, workers=None, overwrite=False,
     """
     began = time.perf_counter()
     output = os.path.abspath(output)
-    workers = workers or cpu_count()
+    workers = workers or best_workers()
     if not sources:
         raise TurboZipError("Nothing to compress.")
     if os.path.isdir(output):
@@ -689,6 +865,7 @@ def compress(sources, output, level=6, workers=None, overwrite=False,
             small = [f for f in files if f.size < LARGE_FILE]
             large = [f for f in files if f.size >= LARGE_FILE]
             total = sum(f.size for f in files)
+            slow = any(is_hard_disk(source) for source in sources)
             done = [0, 0]
 
             def report(size, count):
@@ -714,10 +891,12 @@ def compress(sources, output, level=6, workers=None, overwrite=False,
             blocks = [b""] * len(jobs)
             if jobs:
                 busy = len(small) > 1500 or sum(f.size for f in small) > 64 << 20
-                tail = multiprocessing.get_context("spawn").Value("Q", position)
-                with Pool(workers, busy, tail) as pool:
+                context = multiprocessing.get_context("spawn")
+                tail = context.Value("Q", position)
+                disk = context.Lock() if slow else None
+                with Pool(workers, busy, tail, disk) as pool:
                     if not pool.uses_processes:
-                        jobs = [(*job, tail) for job in jobs]
+                        jobs = [(*job, tail, disk) for job in jobs]
                     for i, (block, added, missed) in pool.run(
                             compress_batch_to, jobs, cancel):
                         blocks[i] = block
@@ -730,7 +909,7 @@ def compress(sources, output, level=6, workers=None, overwrite=False,
             if large:
                 records, position = compress_large_files(
                     out, position, large, level, workers, report, cancel, skipped,
-                    password)
+                    password, threading.Lock() if slow else None)
                 directory += records
                 count += len(records)
 
@@ -855,7 +1034,7 @@ def unpack_legacy(opened, info, out, password):
         if "password" in str(error).lower():
             raise PasswordError("The password is not correct.") from None
         raise
-    except (zipfile.BadZipFile, zlib.error, EOFError) as error:
+    except (zipfile.BadZipFile, standard_zlib.error, EOFError) as error:
         raise TurboZipError(f"Damaged file in archive: {info.filename} ({error})"
                             ) from None
 
@@ -1010,14 +1189,15 @@ def read_member(archive, info, limit, password=None):
 
 
 def extract(archive, destination=None, workers=None, overwrite=False,
-            progress=None, cancel=None, only=None, password=None):
+            progress=None, cancel=None, only=None, password=None, strip=False):
     """Extract an archive, or only verify it when destination is None.
 
     `only` limits the job to some names; a name ending in "/" is a whole folder.
+    strip=True leaves out the top folder, for archives that hold just one.
     """
     began = time.perf_counter()
     archive = os.path.abspath(archive)
-    workers = workers or cpu_count()
+    workers = workers or best_workers()
     infos = read_directory(archive)
     if only is not None:
         only = set(only)
@@ -1034,7 +1214,7 @@ def extract(archive, destination=None, workers=None, overwrite=False,
         folders.add(destination)
     for info in infos:
         if destination is not None:
-            parts = safe_parts(info.filename)
+            parts = safe_parts(info.filename)[1 if strip else 0:]
             target = os.path.join(destination, *parts)
             if info.is_dir():
                 folders.add(target)
@@ -1052,6 +1232,17 @@ def extract(archive, destination=None, workers=None, overwrite=False,
         # Keyed by target, so two workers never write the same file.
         items[os.path.normcase(target) if target else info.header_offset] = Item(
             info, target)
+    needed = sum(item.size for item in items.values())
+    if destination is not None:
+        existing = destination
+        while not os.path.isdir(existing) and os.path.dirname(existing) != existing:
+            existing = os.path.dirname(existing)
+        free = shutil.disk_usage(existing).free
+        if needed > free:
+            raise TurboZipError(f"Not enough space: {human(needed)} needed, "
+                                f"{human(free)} free on that disk.")
+        if is_hard_disk(existing) or is_hard_disk(archive):
+            workers = min(workers, 2)         # more would only make it seek
     try:
         for folder in sorted(folders):
             os.makedirs(folder, exist_ok=True)
@@ -1060,7 +1251,7 @@ def extract(archive, destination=None, workers=None, overwrite=False,
                             ) from None
 
     ordered = sorted(items.values(), key=lambda item: item.offset)
-    total, done, count = sum(i.size for i in ordered), 0, 0
+    total, done, count = needed, 0, 0
     jobs = [(archive, b, password) for b in make_batches(ordered, lambda i: i.size)]
     if progress:
         progress(0, total, 0, len(ordered))
@@ -1074,9 +1265,6 @@ def extract(archive, destination=None, workers=None, overwrite=False,
                   os.path.getsize(archive), time.perf_counter() - began, skipped)
 
 
-# --------------------------------------------------------------------------
-# Text output and command line
-# --------------------------------------------------------------------------
 def human(size):
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if size < 1024 or unit == "TB":
@@ -1084,323 +1272,16 @@ def human(size):
         size /= 1024
 
 
-def summary(result, action):
-    speed = human(result.size / max(result.seconds, 1e-6))
-    text = (f"{action} {result.files:,} files, {human(result.size)} in "
-            f"{result.seconds:.2f} s ({speed}/s)")
-    if action == "Compressed":
-        share = 100 * result.packed / result.size if result.size else 100
-        text += f"\nArchive: {human(result.packed)} ({share:.1f}% of the original)"
-    text += f"\n{result.path}"
-    if result.skipped:
-        text += f"\nWarning: {len(result.skipped)} item(s) were NOT included:"
-        for path, reason in result.skipped[:20]:
-            text += f"\n  {path}: {reason}"
-        if len(result.skipped) > 20:
-            text += f"\n  ...and {len(result.skipped) - 20} more"
-    return text
-
-
-class ConsoleProgress:
-    def __init__(self):
-        self.last = 0.0
-        self.shown = False
-
-    def __call__(self, done, total, files, all_files):
-        now = time.monotonic()
-        if not sys.stderr.isatty() or (now - self.last < 0.1 and done < total):
-            return
-        self.last, self.shown = now, True
-        share = done / total if total else 1
-        bar = "#" * int(share * 30)
-        sys.stderr.write(f"\r[{bar:<30}] {share:4.0%}  {human(done)} of "
-                         f"{human(total)}  {files:,}/{all_files:,} files   ")
-        sys.stderr.flush()
-
-    def finish(self):
-        if self.shown:
-            sys.stderr.write("\n")
-
-
-def default_zip_name(source):
-    source = os.path.abspath(source)
-    return (source if os.path.basename(source) else
-            os.path.join(os.getcwd(), "archive")) + ".zip"
-
-
-def command_line(arguments):
-    parser = argparse.ArgumentParser(
-        prog="turbozip", description="Fast multi-core .zip compressor.",
-        epilog="Run without arguments to open the window.")
-    parser.add_argument("--version", action="version", version=__version__)
-    commands = parser.add_subparsers(dest="command", required=True)
-
-    def command(name, text):
-        sub = commands.add_parser(name, help=text)
-        sub.add_argument("-j", "--jobs", type=int, default=None,
-                         help="number of workers (default: all CPU cores)")
-        sub.add_argument("-p", "--password", action="store_true",
-                         help="ask for a password")
-        return sub
-
-    sub = command("compress", "create a .zip")
-    sub.add_argument("sources", nargs="+", help="files and folders")
-    sub.add_argument("-o", "--output", help="the .zip to create")
-    sub.add_argument("-l", "--level", type=int, default=6, choices=range(10),
-                     metavar="0-9", help="0 store, 1 fastest, 6 default, 9 smallest")
-    sub.add_argument("-f", "--force", action="store_true",
-                     help="replace an existing archive")
-    sub.add_argument("-x", "--exclude", action="append", default=[], metavar="PATTERN",
-                     help="leave out matching names, e.g. '*.log' (repeatable)")
-    sub.add_argument("--skip-junk", action="store_true",
-                     help="leave out caches and files like .DS_Store and Thumbs.db")
-    sub.add_argument("--no-hidden", action="store_true", help="leave out hidden files")
-    sub.add_argument("--verify", action="store_true",
-                     help="check the archive after creating it")
-    sub = command("extract", "extract a .zip")
-    sub.add_argument("archive")
-    sub.add_argument("-d", "--destination",
-                     help="folder to extract to (default: named after the archive)")
-    sub.add_argument("-f", "--force", action="store_true",
-                     help="extract into a folder that already has files")
-    sub = command("test", "check that a .zip is intact")
-    sub.add_argument("archive")
-    args = parser.parse_args(arguments)
-    if args.jobs is not None and args.jobs < 1:
-        parser.error("--jobs must be at least 1")
-
-    bar = ConsoleProgress()
-
-    def unpack(archive, destination=None, force=False):
-        password = getpass.getpass("Password: ") if args.password else None
-        while True:
-            try:
-                return extract(archive, destination, args.jobs, force, bar,
-                               password=password)
-            except PasswordError as error:
-                if not sys.stdin.isatty():
-                    raise
-                print(error, file=sys.stderr)
-                password = getpass.getpass("Password (empty to stop): ")
-                if not password:
-                    raise
-
-    try:
-        if args.command == "compress":
-            password = None
-            if args.password:
-                password = getpass.getpass("New password: ")
-                if not password:
-                    raise TurboZipError("The password is empty.")
-                if getpass.getpass("Repeat it: ") != password:
-                    raise TurboZipError("The passwords are not the same.")
-            result = compress(args.sources,
-                              args.output or default_zip_name(args.sources[0]),
-                              args.level, args.jobs, args.force, bar, None, password,
-                              args.exclude + (list(JUNK) if args.skip_junk else []),
-                              not args.no_hidden)
-            bar.finish()
-            print(summary(result, "Compressed"))
-            if args.verify:
-                extract(result.path, None, args.jobs, password=password)
-                print("Verified: every file in the archive is intact.")
-        elif args.command == "extract":
-            result = unpack(args.archive,
-                            args.destination or os.path.splitext(args.archive)[0],
-                            args.force)
-            bar.finish()
-            print(summary(result, "Extracted"))
-        else:
-            result = unpack(args.archive)
-            bar.finish()
-            print(summary(result, "Tested OK:"))
-        return 1 if result.skipped else 0
-    except (TurboZipError, OSError) as error:
-        bar.finish()
-        print(f"Error: {error}", file=sys.stderr)
-        return 2
-    except KeyboardInterrupt:
-        bar.finish()
-        print("Cancelled.", file=sys.stderr)
-        return 130
-
-
-# --------------------------------------------------------------------------
-# Window
-# --------------------------------------------------------------------------
-def run_window():
-    """Basic window, used when PySide6 or turbozip_gui.py is missing."""
-    import queue
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
-
-    levels = {"Fastest (level 1)": 1, "Balanced (level 6)": 6,
-              "Smallest (level 9)": 9, "No compression": 0}
-    root = tk.Tk()
-    root.title("TurboZip")
-    root.minsize(560, 400)
-    messages, cancel, sources = queue.Queue(), threading.Event(), []
-    level = tk.StringVar(value="Balanced (level 6)")
-    status = tk.StringVar(value="Add a folder or files, then press Compress.")
-    running = tk.BooleanVar(value=False)
-
-    frame = ttk.Frame(root, padding=14)
-    frame.pack(fill="both", expand=True)
-    frame.columnconfigure(0, weight=1)
-    frame.rowconfigure(1, weight=1)
-    top = ttk.Frame(frame)
-    top.grid(sticky="ew")
-    box = tk.Listbox(frame, height=8, activestyle="none")
-    box.grid(row=1, sticky="nsew", pady=10)
-    options = ttk.Frame(frame)
-    options.grid(row=2, sticky="ew")
-    bar = ttk.Progressbar(frame, maximum=1000)
-    bar.grid(row=3, sticky="ew", pady=10)
-    ttk.Label(frame, textvariable=status, justify="left", wraplength=520).grid(
-        row=4, sticky="ew")
-
-    def add(paths):
-        for path in paths:
-            if path and path not in sources:
-                sources.append(path)
-                box.insert("end", path)
-
-    def clear():
-        sources.clear()
-        box.delete(0, "end")
-
-    def start(job, action):
-        cancel.clear()
-        running.set(True)
-        for button in buttons:
-            button.state(["disabled"])
-        stop.state(["!disabled"])
-        bar["value"] = 0
-        status.set("Working...")
-        latest = [0.0]
-
-        def progress(*values):
-            now = time.monotonic()
-            if now - latest[0] > 0.05:
-                latest[0] = now
-                messages.put(("progress", values))
-
-        def work():
-            try:
-                messages.put(("done", summary(job(progress), action)))
-            except Cancelled:
-                messages.put(("stopped", "Cancelled."))
-            except Exception as error:        # shown to the user, not swallowed
-                messages.put(("failed", str(error) or repr(error)))
-
-        threading.Thread(target=work).start()
-
-    def poll():
-        try:
-            while True:
-                kind, value = messages.get_nowait()
-                if kind == "progress":
-                    done, total, files, all_files = value
-                    bar["value"] = 1000 * done / total if total else 0
-                    status.set(f"{human(done)} of {human(total)}, "
-                               f"{files:,} of {all_files:,} files")
-                    continue
-                running.set(False)
-                for button in buttons:
-                    button.state(["!disabled"])
-                stop.state(["disabled"])
-                bar["value"] = 1000 if kind == "done" else 0
-                status.set(value)
-                if kind == "failed":
-                    messagebox.showerror("TurboZip", value)
-        except queue.Empty:
-            pass
-        root.after(60, poll)
-
-    def on_compress():
-        if not sources:
-            messagebox.showinfo("TurboZip", "Add a folder or some files first.")
-            return
-        suggestion = default_zip_name(sources[0])
-        output = filedialog.asksaveasfilename(      # asks before replacing
-            title="Save archive as", defaultextension=".zip",
-            initialdir=os.path.dirname(suggestion),
-            initialfile=os.path.basename(suggestion),
-            filetypes=[("Zip archive", "*.zip")])
-        if output:
-            chosen, strength = list(sources), levels[level.get()]
-            start(lambda progress: compress(chosen, output, strength, None, True,
-                                            progress, cancel), "Compressed")
-
-    def on_extract():
-        archive = filedialog.askopenfilename(
-            title="Archive to extract", filetypes=[("Zip archive", "*.zip")])
-        parent = archive and filedialog.askdirectory(
-            title="Extract into which folder?", initialdir=os.path.dirname(archive))
-        if parent:
-            # A new folder named after the archive, so nothing is overwritten.
-            base = os.path.join(parent,
-                                os.path.splitext(os.path.basename(archive))[0])
-            target, number = base, 2
-            while os.path.exists(target):
-                target, number = f"{base} ({number})", number + 1
-            start(lambda progress: extract(archive, target, None, False, progress,
-                                           cancel), "Extracted")
-
-    def on_close():
-        if running.get():
-            cancel.set()
-            root.after(100, on_close)
-        else:
-            root.destroy()
-
-    def button(parent, text, action):
-        made = ttk.Button(parent, text=text, command=action)
-        made.pack(side="left", padx=(0, 6))
-        return made
-
-    buttons = [
-        button(top, "Add folder", lambda: add([filedialog.askdirectory()])),
-        button(top, "Add files", lambda: add(filedialog.askopenfilenames())),
-        button(top, "Clear", clear)]
-    ttk.Combobox(options, textvariable=level, values=list(levels),
-                 state="readonly", width=20).pack(side="left", padx=(0, 6))
-    buttons += [button(options, "Compress", on_compress),
-                button(options, "Extract a zip...", on_extract)]
-    stop = button(options, "Cancel", cancel.set)
-    stop.state(["disabled"])
-    root.protocol("WM_DELETE_WINDOW", on_close)
-    poll()
-    root.mainloop()
-
-
-def ask_in_console():
-    """Used when there is no display or tkinter is not installed."""
-    source = input("File or folder to compress: ").strip().strip("\"'")
-    if not source:
-        return 0
-    return command_line(["compress", "--", os.path.expanduser(source)])
-
-
 def main():
-    if len(sys.argv) > 1:
-        return command_line(sys.argv[1:])
     try:
-        import turbozip_gui                   # the full app, if it can run here
-    except ImportError:
-        pass
-    else:
-        if turbozip_gui.can_run():
-            return turbozip_gui.run()
-    try:
-        run_window()
-        return 0
-    except Exception as error:
-        if type(error).__name__ not in ("TclError", "ModuleNotFoundError",
-                                        "ImportError"):
-            raise
-        print(f"No window available ({error}); using the console instead.")
-        return ask_in_console()
+        import turbozip_gui
+    except ImportError as error:
+        print(f"TurboZip cannot start: {error}.\n\n"
+              "Keep turbozip.py and turbozip_gui.py in the same folder, and install "
+              "what the app needs:\n\n    pip install PySide6-Essentials cryptography",
+              file=sys.stderr)
+        return 1
+    return turbozip_gui.run(sys.argv[1:])
 
 
 if __name__ == "__main__":
