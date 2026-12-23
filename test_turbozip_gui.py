@@ -424,7 +424,8 @@ class AppTests(unittest.TestCase):
     def test_estimate_and_space_warning(self):
         page = self.set_up_items()
         self.until(lambda: page.expected)
-        self.assertIn("Estimated size", page.guess.text())
+        self.until(lambda: len(page.guesses) == len(page.LEVELS))
+        self.assertIn("about", page.level.group.button(1).note)
         with mock.patch.object(gui.shutil, "disk_usage",
                                return_value=mock.Mock(free=1)), \
                 mock.patch.object(self.window, "confirm", return_value=False) as ask:
@@ -432,7 +433,37 @@ class AppTests(unittest.TestCase):
         self.assertIn("enough space", ask.call_args[0][0])
         self.assertFalse(self.window.busy())
         page.clear()
-        self.assertEqual(page.guess.text(), "")
+        self.assertEqual(page.level.group.button(1).note, "")
+
+    def test_changing_the_compression_between_jobs(self):
+        with open(os.path.join(self.src, "a.txt"), "wb") as f:
+            f.write(b"".join(b"%d squared is %d\n" % (i, i * i) for i in range(30_000)))
+        page = self.set_up_items()
+        self.assertEqual(page.go.text(), "Compress")
+        sizes = []
+        for i in (1, 0, 3, 4, 1):
+            page.level.group.button(i).click()
+            page.go.click()
+            self.assertFalse(page.level.group.button(0).isEnabled())    # locked
+            self.until(lambda: not self.window.busy())
+            self.assertTrue(page.level.group.button(0).isEnabled())
+            self.assertIn(page.NAMES[i], self.window.job.detail.text())
+            sizes.append(os.path.getsize(self.window.job.path))
+        self.until(lambda: page.guess_key and page.go.text() == "Compress again")
+        self.assertEqual(sizes[0], sizes[4])
+        self.assertTrue(sizes[2] < sizes[0] < sizes[1] < sizes[3], sizes)
+        page.level.choose(3)
+        self.window.close()
+        self.assertEqual(gui.Window(self.window.settings).compress.level.value(), 3)
+
+    def test_already_compressed_files_are_explained(self):
+        path = os.path.join(self.tmp, "film.mp4")
+        with open(path, "wb") as f:
+            f.write(os.urandom(2 << 20))
+        page = self.window.compress
+        page.add([path])
+        self.until(lambda: page.guess.text())
+        self.assertIn("already compressed", page.guess.text())
 
     def test_clutter_suggestion(self):
         folder = os.path.join(self.src, "node_modules")

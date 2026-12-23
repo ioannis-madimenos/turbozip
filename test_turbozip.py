@@ -76,6 +76,58 @@ class TurboZipTests(unittest.TestCase):
                 self.round_trip(level=level, overwrite=True)
                 shutil.rmtree(os.path.join(self.tmp, "own"))
 
+    @unittest.skipUnless(tz.lzma, "this Python has no XZ")
+    def test_smallest(self):
+        self.sample()
+        self.put("words.txt", b"".join(b"%d squared is %d\n" % (i, i * i)
+                                       for i in range(400_000)))     # several blocks
+        sizes = {}
+        for level in (9, tz.SMALLEST):
+            sizes[level] = tz.compress([self.src], self.zip, level, overwrite=True).packed
+        self.assertLess(sizes[tz.SMALLEST], sizes[9] * 0.9)
+        with zipfile.ZipFile(self.zip) as made:
+            kinds = {i.filename: i.compress_type for i in made.infolist()}
+        self.assertEqual(kinds["src/words.txt"], tz.XZ)
+        self.assertTrue(set(kinds.values()) <= {tz.STORED, tz.DEFLATED, tz.XZ})
+        out = os.path.join(self.tmp, "own")
+        tz.extract(self.zip, out)
+        self.assertEqual(tree(self.src), tree(os.path.join(out, "src")))
+        if shutil.which("7z"):
+            subprocess.run(["7z", "t", self.zip], check=True, capture_output=True)
+        info = next(i for i in tz.read_directory(self.zip) if "words" in i.filename)
+        self.assertEqual(tz.read_member(self.zip, info, 11), b"0 squared i")
+        with open(self.zip, "r+b") as f:
+            f.seek(info.header_offset + info.compress_size // 2)
+            old = f.read(1)
+            f.seek(-1, 1)
+            f.write(bytes([old[0] ^ 0xFF]))
+        with self.assertRaisesRegex(tz.TurboZipError, "Damaged"):
+            tz.extract(self.zip)
+
+    @unittest.skipUnless(tz.lzma and tz.passwords_available(), "packages missing")
+    def test_smallest_with_a_password(self):
+        self.put("big.txt", b"".join(b"line %d\n" % i for i in range(700_000)))
+        self.put("small.txt", b"some words " * 300)
+        tz.compress([self.src], self.zip, tz.SMALLEST, password="secret")
+        out = os.path.join(self.tmp, "own")
+        tz.extract(self.zip, out, password="secret")
+        self.assertEqual(tree(self.src), tree(os.path.join(out, "src")))
+        with self.assertRaises(tz.PasswordError):
+            tz.extract(self.zip, password="wrong")
+        if shutil.which("7z"):
+            subprocess.run(["7z", "t", "-psecret", self.zip], check=True,
+                           capture_output=True)
+
+    @unittest.skipUnless(tz.lzma, "this Python has no XZ")
+    def test_joining_xz_blocks(self):
+        for count in (1, 2, 127, 128, 300):   # the counts are stored in 7-bit parts
+            joiner, parts = tz.XzJoiner(), [b"%d" % i * (i + 1) for i in range(count)]
+            made = b"".join(joiner.add(tz.xz_stream(p), i == count - 1)
+                            for i, p in enumerate(parts))
+            reader = tz.lzma.LZMADecompressor(tz.lzma.FORMAT_XZ)
+            self.assertEqual(reader.decompress(made), b"".join(parts))
+            self.assertTrue(reader.eof and not reader.unused_data)
+
     def test_many_files_uses_processes(self):
         for i in range(2500):
             self.put(f"d{i % 40}/f{i}.txt", b"line %d\n" % i * (i % 300))

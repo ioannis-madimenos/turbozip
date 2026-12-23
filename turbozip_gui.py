@@ -237,20 +237,52 @@ class PathLabel(QLabel):
         self.fit()
 
 
+class Choice(QPushButton):
+    """One line of a tall list of choices, with a note at the right."""
+
+    def __init__(self, name):
+        super().__init__()
+        self.name, self.note = name, ""
+        self.setAccessibleName(name)
+
+    def show_note(self, note):
+        self.note = note
+        self.setAccessibleDescription(note)
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)             # the background; the text comes here
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        on, live = self.isChecked(), self.isEnabled()
+        ring = QRectF(12, self.height() / 2 - 7, 14, 14)
+        p.setPen(QPen(QColor(theme["link" if on and live else "soft"]), 1.6))
+        p.drawEllipse(ring)
+        if on:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(theme["link" if live else "soft"]))
+            p.drawEllipse(ring.adjusted(3.5, 3.5, -3.5, -3.5))
+        p.setPen(QColor(theme["ink" if live else "soft"]))
+        p.drawText(self.rect().adjusted(36, 0, -12, 0), Qt.AlignVCenter, self.name)
+        p.setPen(QColor(theme["ink" if on and live else "soft"]))
+        p.drawText(self.rect().adjusted(36, 0, -12, 0),
+                   Qt.AlignVCenter | Qt.AlignRight, self.note)
+
+
 class Segments(QFrame):
     """A row of choices where exactly one is active."""
     changed = Signal(int)
 
-    def __init__(self, names, tips=()):
+    def __init__(self, names, tips=(), tall=False):
         super().__init__()
         self.setObjectName("segments")
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        row = QHBoxLayout(self)
+        row = QVBoxLayout(self) if tall else QHBoxLayout(self)
         row.setContentsMargins(3, 3, 3, 3)
         row.setSpacing(2)
         self.group = QButtonGroup(self)
         for i, name in enumerate(names):
-            made = QPushButton(name)
+            made = Choice(name) if tall else QPushButton(name)
             made.setObjectName("segment")
             made.setCheckable(True)
             made.setFocusPolicy(Qt.TabFocus)
@@ -287,6 +319,8 @@ class Switch(QCheckBox):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         on, middle = self.isChecked(), self.height() / 2
+        if not self.isEnabled():
+            p.setOpacity(0.5)
         body = QRectF(1.5, middle - 10, 36, 20)
         if self.hasFocus():
             p.setPen(QPen(QColor(theme["ink"]), 2))
@@ -1263,11 +1297,14 @@ class SourceRow(QWidget):
 
 
 class CompressPage(QWidget):
-    LEVELS = (1, 6, 9, 0)
-    HINTS = ("Quickest. The archive is usually noticeably larger.",
-             "Nearly the smallest size, and still very quick.",
-             "Takes longer to save a little more space.",
-             "Packs files together without shrinking them.")
+    LEVELS = (1, 6, 9, tz.SMALLEST, 0)
+    NAMES = ("Fast", "Balanced", "Small", "Smallest", "No compression")
+    HINTS = ("Quickest, for a larger archive. Opens everywhere.",
+             "Best for most uses. Opens everywhere.",
+             "Slower than Balanced, to save a little more. Opens everywhere.",
+             "Much slower, and often far smaller. Opens in TurboZip and 7-Zip, but "
+             "not in Windows Explorer and other basic tools.",
+             "Packs files together without shrinking them. Opens everywhere.")
 
     def __init__(self, window):
         super().__init__()
@@ -1325,7 +1362,7 @@ class CompressPage(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll.viewport().setObjectName("plain")
         self.scroll.setFocusPolicy(Qt.NoFocus)
-        inner = QWidget()
+        inner = self.options = QWidget()
         inner.setObjectName("plain")
         self.scroll.setWidget(inner)
         outer.addWidget(self.scroll, 1)
@@ -1351,15 +1388,17 @@ class CompressPage(QWidget):
         column.addWidget(self.inside_hint)
         column.addSpacing(12)
         column.addWidget(label("Compression", "heading"))
-        self.level = Segments(("Fast", "Balanced", "Small", "None"), self.HINTS)
+        self.level = Segments(self.NAMES, self.HINTS, tall=True)
+        self.level.group.button(3).setEnabled(bool(tz.lzma))
         self.level.changed.connect(
-            lambda i: (self.hint.setText(self.HINTS[i]), self.look_ahead()))
+            lambda i: (self.hint.setText(self.HINTS[i]), self.show_guesses()))
         column.addWidget(self.level)
         self.hint = label(self.HINTS[0], "small", True)
         column.addWidget(self.hint)
         self.guess = label("", "small", True)
         column.addWidget(self.guess)
-        self.guess_key = self.guess_task = self.expected = None
+        self.guess_key = self.guess_task = None
+        self.guesses, self.last_made = {}, None
         column.addSpacing(4)
         self.verify = Switch("Check the archive afterwards")
         self.verify.setToolTip("Reads everything back and compares checksums")
@@ -1454,31 +1493,59 @@ class CompressPage(QWidget):
         """Estimate the archive size and point out clutter, once files are counted."""
         rows, level = self.rows(), self.LEVELS[self.level.value()]
         if not rows or any(r.files is None for r in rows):
-            self.guess_key = self.guess_task = self.expected = None
-            self.guess.setText("")
+            self.stop_guessing()
+            self.guess_key = None
+            self.show_guesses()
             self.tip.hide()
             return
-        key = level, tuple(id(r.counter) for r in rows)
+        key = tuple(id(r.counter) for r in rows)
         if key == self.guess_key:
             return
-        self.guess_key, self.expected = key, None
+        self.stop_guessing()
+        self.guess_key = key
+        self.show_guesses()
         self.show_tip()
         files = [f for r in rows for f in r.found]
-        size = sum(r.size for r in rows)
-        task = self.guess_task = Task(lambda _: tz.estimate(files, level))
+        order = [level] + [n for n in self.LEVELS if n not in (level, tz.SMALLEST)]
+        if tz.lzma and level != tz.SMALLEST:
+            order.append(tz.SMALLEST)         # takes the longest
 
-        def finish(guess):
-            if self.guess_task is not task:
-                return
-            self.expected = guess
-            text = f"Estimated size: about {tz.human(guess)}."
-            if level and size > 10 << 20 and guess > 0.97 * size:
-                text += (" These files are already compressed, so they will hardly "
-                         "get smaller.")
-            self.guess.setText(text if size else "")
+        def look(task):
+            for each in order:
+                task.progress.emit((each, tz.estimate(files, each, cancel=task.cancel)))
 
-        task.done.connect(finish)
+        task = self.guess_task = Task(look)
+
+        def arrive(found):
+            if self.guess_task is task:
+                self.guesses[found[0]] = found[1]
+                self.show_guesses()
+
+        task.progress.connect(arrive)
         task.start()
+
+    def stop_guessing(self):
+        if self.guess_task:
+            self.guess_task.cancel.set()
+        self.guess_task, self.guesses = None, {}
+
+    @property
+    def expected(self):
+        """The estimated size with the chosen setting, or None if not known yet."""
+        return self.guesses.get(self.LEVELS[self.level.value()])
+
+    def show_guesses(self):
+        size = sum(r.size or 0 for r in self.rows())
+        for i, level in enumerate(self.LEVELS):
+            guess = self.guesses.get(level) if size else None
+            self.level.group.button(i).show_note(
+                f"about {tz.human(guess)}" if guess else "")
+        best = min((g for n, g in self.guesses.items() if n), default=0)
+        self.guess.setText(
+            "These files are already compressed, such as photos, videos or archives. "
+            "Every setting gives about the same size."
+            if size > 1 << 20 and len(self.guesses) > 1 and best > 0.97 * size else "")
+        self.guess.setVisible(bool(self.guess.text()))
 
     def show_tip(self):
         clutter = {}
@@ -1620,16 +1687,22 @@ class CompressPage(QWidget):
         self.where.show_path(self.folder)
         folders = [os.path.basename(r.path) for r in rows if r.is_folder]
         self.inside.setVisible(bool(folders))
-        self.inside_hint.setVisible(bool(folders))
+        self.inside_hint.setVisible(bool(folders) and self.inside.isChecked())
         if folders:
             name = f"\u201c{folders[0]}\u201d" if len(folders) == 1 else "each folder"
-            self.inside_hint.setText(
-                f"Only what is inside {name} goes in the archive."
-                if self.inside.isChecked() else
-                f"The archive will contain {name} with everything in it.")
+            self.inside_hint.setText(f"Only what is inside {name} goes in the archive.")
+            self.inside.setToolTip(f"On: only what is inside {name} goes in the archive.\n"
+                                   f"Off: the archive contains {name} with everything "
+                                   "in it.")
         self.show_more_title()
         self.look_ahead()
-        self.go.setEnabled(bool(rows) and not self.window_.busy())
+        busy = self.window_.busy()
+        self.options.setEnabled(not busy)     # a running job keeps its settings
+        self.options.setToolTip("These can be changed when the job is done."
+                                if busy else "")
+        self.go.setEnabled(bool(rows) and not busy)
+        again = self.last_made and self.last_made == self.guess_key
+        self.go.setText("Compress again" if again else "Compress")
 
     def suggest(self, rows):
         if not rows:
@@ -1683,6 +1756,7 @@ class CompressPage(QWidget):
                     f"{tz.human(free)} is free in that folder.", "Try anyway"):
             return
         level, workers = self.LEVELS[self.level.value()], self.workers()
+        self.used, making = self.NAMES[self.level.value()], self.guess_key
         password, filters = self.password.text() or None, self.filters()
         filters["inside"] = self.inside.isChecked()
         verify = self.verify.isChecked()
@@ -1714,14 +1788,14 @@ class CompressPage(QWidget):
                                    task.cancel, None, password)
                 except tz.Cancelled:
                     checked = False           # the finished archives are kept
-            return results, checked, bool(password)
+            return results, checked, bool(password), making
 
         self.window_.job.run("Compressing", title, work, self.finished,
                              "Archives already finished were kept." if separate
                              else "Nothing was changed.")
 
     def finished(self, outcome):
-        results, checked, locked = outcome
+        results, checked, locked, self.last_made = outcome
         result, many = results[0], len(results) > 1
         if many:
             result = tz.Result(
@@ -1736,6 +1810,7 @@ class CompressPage(QWidget):
             saved = 1 - share
             words = (f"{tz.human(result.size)} \u2192 {tz.human(result.packed)}"
                      + (f", {saved:.0%} smaller" if saved >= 0.005 else ""))
+        words = f"{self.used}: {words[:1].lower() + words[1:]}"
         words += f". {plural(result.files, 'file')} in {duration(result.seconds)}"
         if checked:
             words += ", checked and intact"
@@ -2381,10 +2456,12 @@ class Window(QWidget):
         self.overlay = DropOverlay(self)
 
         try:
-            level = int(self.settings.value("level", 1))
+            level = int(self.settings.value("compression", 6))
         except (TypeError, ValueError):
-            level = 1
-        self.compress.level.choose(level if 0 <= level < 4 else 1)
+            level = 6
+        if level not in self.compress.LEVELS or level == tz.SMALLEST and not tz.lzma:
+            level = 6
+        self.compress.level.choose(self.compress.LEVELS.index(level))
         for name, made in self.saved_switches():
             made.setChecked(self.settings.value(name, "false") in ("true", True))
         self.archive.wrap.setChecked(
@@ -2560,7 +2637,8 @@ class Window(QWidget):
                     self.close()
             return
         self.settings.setValue("geometry", self.saveGeometry())
-        self.settings.setValue("level", self.compress.level.value())
+        self.settings.setValue("compression",
+                               self.compress.LEVELS[self.compress.level.value()])
         for name, made in self.saved_switches():
             self.settings.setValue(name, made.isChecked())
         self.settings.setValue("new_folder", self.archive.wrap.isChecked())

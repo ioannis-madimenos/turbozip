@@ -31,6 +31,9 @@ In PyCharm: open `turbozip.py` and press Run.
 - **Leave out the top folder:** packs only what is inside a folder, without the folder
   around it. When extracting, turn off *New folder* to put the files straight into the
   folder you choose. Files already there are never replaced.
+- **Compression:** five settings, each showing the size to expect before you start.
+  *Smallest* uses XZ. Those archives open in TurboZip and 7-Zip, but not in Windows
+  Explorer and other basic tools; the other settings open everywhere.
 - **More options:** password, files to leave out, processor use, a separate `.zip` per
   item, and opening the folder when done. It shows how many options are on.
 - Light and dark appearance, following the system unless you choose one.
@@ -79,6 +82,8 @@ programs running. Your numbers will differ.
   write it directly into its own place in the archive.
 - Files of 4 MiB or more are split into 1 MiB chunks compressed in parallel. Each
   chunk is primed with the 32 KiB before it, which keeps the ratio close to normal.
+- *Smallest* compresses each file with both deflate and XZ and keeps the better one.
+  Large files are split into 4 MiB blocks of one standard XZ stream.
 - Formats that are already compressed (jpg, mp4, zip...) are stored as they are.
 - The archive is built in a temporary file and only takes its final name when
   complete, so a cancelled job never leaves a broken archive.

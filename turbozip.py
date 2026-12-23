@@ -10,6 +10,8 @@ How it is fast
     bottleneck.
   * Large files are cut into 1 MiB chunks compressed in parallel. Each chunk is
     primed with the previous 32 KiB, so the ratio stays close to normal deflate.
+  * The "smallest" level uses XZ, with the pieces of a large file as blocks of one
+    standard XZ stream, so that it runs in parallel too.
   * Data that cannot shrink (jpg, mp4, encrypted...) is stored as it is.
 
 How it adapts
@@ -47,6 +49,11 @@ from concurrent.futures import (FIRST_COMPLETED, ProcessPoolExecutor,
                                 ThreadPoolExecutor, wait)
 from contextlib import nullcontext
 
+try:
+    import lzma
+except ImportError:                           # some builds of Python lack it
+    lzma = None
+
 zlib = standard_zlib
 if "ng" not in standard_zlib.ZLIB_RUNTIME_VERSION:
     try:                                      # the same library, but much faster
@@ -54,9 +61,11 @@ if "ng" not in standard_zlib.ZLIB_RUNTIME_VERSION:
     except ImportError:
         pass
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
-STORED, DEFLATED = 0, 8
+STORED, DEFLATED, XZ = 0, 8, 95
+SMALLEST = 10                 # the level above 9: XZ, which few basic tools can open
+XZ_CHUNK = 4 << 20            # it needs larger pieces to do well
 CHUNK = 1 << 20               # piece size for large files
 WINDOW = 32 << 10             # deflate history window
 LARGE_FILE = 4 << 20          # files from this size are split into chunks
@@ -234,13 +243,13 @@ def aes_fields(flag, method):
 
 
 def local_header(raw, flag, method, when, crc, csize, size, zip64=False, aes=False):
-    extra, version = b"", 45 if zip64 else 20
+    extra, version = b"", 63 if method == XZ else 45 if zip64 else 20
     if zip64:
         extra = struct.pack("<HHQQ", 1, 16, size, csize)
         size = csize = ZIP64_LIMIT
     if aes:                                   # the plain checksum is left out
         flag, method, mark = aes_fields(flag, method)
-        extra, version, crc = extra + mark, 51, 0
+        extra, version, crc = extra + mark, max(version, 51), 0
     return struct.pack("<IHHHHHIIIHH", 0x04034B50, version, flag,
                        method, when[0], when[1], crc, csize, size,
                        len(raw), len(extra)) + raw + extra
@@ -257,10 +266,10 @@ def central_record(raw, flag, method, when, crc, csize, size, mode, offset,
         offset = ZIP64_LIMIT
     extra = struct.pack("<HH", 1, len(big)) + big if big else b""
     attributes = (mode & 0xFFFF) << 16 | (0x10 if stat.S_ISDIR(mode) else 0)
-    version = 45 if big else 20
+    version = 63 if method == XZ else 45 if big else 20
     if aes:
         flag, method, mark = aes_fields(flag, method)
-        extra, version, crc = extra + mark, 51, 0
+        extra, version, crc = extra + mark, max(version, 51), 0
     return struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 3 << 8 | version,
                        version, flag, method, when[0], when[1], crc, csize,
                        size, len(raw), len(extra), 0, 0, 0, attributes,
@@ -544,30 +553,43 @@ def find_clutter(files):
     return found
 
 
-def estimate(files, level, samples=64, piece=128 << 10):
+def estimate(files, level, samples=64, cancel=None):
     """Guess the archive size by compressing samples spread over all the data."""
     total = sum(f.size for f in files)
     records = sum(76 + 2 * len(f.name) for f in files) + 22
     if not total or not level:
         return total + records
-    step, position, start, ratios = total / samples, total / samples / 2, 0, []
+    # XZ gains from seeing more at once, so it gets larger samples.
+    piece = 512 << 10 if level == SMALLEST else 128 << 10
+    step, position, start, places = total / samples, total / samples / 2, 0, []
     for entry in files:
         end = start + entry.size
         while position < end:
-            inside = int(position - start)
+            places.append((entry, int(position - start)))
             position += step
-            if is_precompressed(entry.name):
-                ratios.append(1.0)
-                continue
-            try:
-                with open(entry.path, "rb", buffering=0) as source:
-                    source.seek(max(0, min(inside, entry.size - piece)))
-                    data = source.read(piece)
-            except OSError:
-                continue
-            if data:
-                ratios.append(min(1.0, len(zlib.compress(data, level)) / len(data)))
         start = end
+
+    def ratio(place):
+        check_cancel(cancel)
+        entry, inside = place
+        if is_precompressed(entry.name):
+            return 1.0
+        try:
+            with open(entry.path, "rb", buffering=0) as source:
+                source.seek(max(0, min(inside, entry.size - piece)))
+                data = source.read(piece)
+        except OSError:
+            return None
+        if not data:
+            return None
+        sizes = [len(data), len(zlib.compress(data, min(level, 9)))]
+        if level == SMALLEST:
+            sizes.append(len(xz_stream(data)))
+        return min(sizes) / len(data)
+
+    # Half the processor at most: the window has to stay quick meanwhile.
+    with ThreadPoolExecutor(min(4, best_workers(0.5))) as pool:
+        ratios = [r for r in pool.map(ratio, places) if r is not None]
     return int(total * (sum(ratios) / len(ratios) if ratios else 1)) + records
 
 
@@ -648,6 +670,42 @@ def read_file(path, size):
         os.close(fd)
 
 
+def xz_stream(data):
+    return lzma.compress(data, lzma.FORMAT_XZ, lzma.CHECK_CRC32, filters=[
+        {"id": lzma.FILTER_LZMA2, "preset": 6,
+         "dict_size": min(max(len(data), 4096), XZ_CHUNK)}])
+
+
+class XzJoiner:
+    """Turns separate .xz streams into the blocks of a single one."""
+
+    def __init__(self):
+        self.count, self.records = 0, b""
+
+    def add(self, stream, last):
+        """Return what to write for the next stream."""
+        size = (int.from_bytes(stream[-8:-4], "little") + 1) * 4
+        index, block = stream[-12 - size:-12], stream[12:-12 - size]
+        end = 2                               # after the marker and the count, 1
+        for _ in range(2):                    # two numbers of variable length
+            while index[end] & 0x80:
+                end += 1
+            end += 1
+        self.records += index[2:end]
+        self.count += 1
+        out = block if self.count > 1 else stream[:12] + block
+        if last:
+            number, left = b"", self.count
+            while left > 0x7F:
+                number, left = number + bytes([left & 0x7F | 0x80]), left >> 7
+            index = b"\0" + number + bytes([left]) + self.records
+            index += bytes(-len(index) % 4)
+            index += struct.pack("<I", standard_zlib.crc32(index))
+            footer = struct.pack("<I", len(index) // 4 - 1) + stream[6:8]
+            out += index + struct.pack("<I", standard_zlib.crc32(footer)) + footer + b"YZ"
+        return out
+
+
 def seems_random(samples):
     """True if quick tries show that compressing would be a waste of time."""
     raw = packed = 0
@@ -671,10 +729,14 @@ def compress_batch(files, level, password=None, disk=None):
         if level and data and not is_precompressed(name) and not (
                 len(data) > 128 << 10 and seems_random(
                     data[len(data) * i // 4:][:4096] for i in range(4))):
-            packer = zlib.compressobj(level, zlib.DEFLATED, -15)
+            packer = zlib.compressobj(min(level, 9), zlib.DEFLATED, -15)
             packed = packer.compress(data) + packer.flush()
             if len(packed) < len(data):
                 method, body = DEFLATED, packed
+            if level == SMALLEST and len(data) > 512:
+                packed = xz_stream(data)
+                if len(packed) < len(body) * 0.99:      # keep the common kind if equal
+                    method, body = XZ, packed
         if password:
             body = encrypt_whole(body, password)
         raw, flag = encode_name(name)
@@ -712,7 +774,7 @@ def write_all(out, data):
 def compress_chunk(path, offset, length, last, level, disk=None):
     """Worker: compress one piece of a large file."""
     with disk or nullcontext(), open(path, "rb", buffering=0) as source:
-        history = min(offset, WINDOW) if level else 0
+        history = min(offset, WINDOW) if 0 < level < SMALLEST else 0
         source.seek(offset - history)
         want, parts = history + length, []
         while want:
@@ -726,6 +788,8 @@ def compress_chunk(path, offset, length, last, level, disk=None):
     crc = zlib.crc32(body)
     if not level:
         return body, crc, length
+    if level == SMALLEST:
+        return xz_stream(data), crc, length
     if history:
         packer = zlib.compressobj(level, zlib.DEFLATED, -15, 8,
                                   zlib.Z_DEFAULT_STRATEGY, data[:history])
@@ -761,13 +825,15 @@ def compress_large_files(out, position, files, level, workers, report, cancel,
             except OSError as error:
                 yield entry, None, error
                 continue
-            for offset in range(0, entry.size, CHUNK):
-                length = min(CHUNK, entry.size - offset)
+            method = STORED if store else XZ if level == SMALLEST else DEFLATED
+            step = XZ_CHUNK if method == XZ else CHUNK
+            for offset in range(0, entry.size, step):
+                length = min(step, entry.size - offset)
                 last = offset + length == entry.size
                 yield entry, pool.submit(compress_chunk, entry.path, offset,
                                          length, last, 0 if store else level,
                                          disk), \
-                    (STORED if store else DEFLATED, last)
+                    (method, last)
 
     with ThreadPoolExecutor(workers) as pool:
         queue, source, exhausted = deque(), chunks(), False
@@ -789,7 +855,7 @@ def compress_large_files(out, position, files, level, workers, report, cancel,
                         future.cancel()
                     continue
                 if entry is not current:
-                    current, crc, csize = entry, 0, 0
+                    current, crc, csize, joiner = entry, 0, 0, XzJoiner()
                     raw, flag = encode_name(entry.name)
                     when = dos_datetime(entry.mtime)
                     zip64 = entry.size >= ZIP64_FILE
@@ -812,6 +878,8 @@ def compress_large_files(out, position, files, level, workers, report, cancel,
                     failed, position = entry, start     # reuse the space
                     report(entry.size - (csize and done_bytes), 1)
                     continue
+                if info[0] == XZ:
+                    piece = joiner.add(piece, info[1])
                 if aes:
                     piece = cipher.encrypt(piece)
                 out.seek(position)
@@ -848,6 +916,7 @@ def compress(sources, output, level=6, workers=None, overwrite=False,
              inside=False):
     """Create a zip from files and folders.
 
+    level is 0 to 9, or SMALLEST, which only 7-Zip and similar programs can open.
     password encrypts the contents with AES-256 (file names stay readable).
     exclude, hidden and inside choose what goes in, see scan().
 
@@ -867,6 +936,9 @@ def compress(sources, output, level=6, workers=None, overwrite=False,
         raise TurboZipError("The output cannot replace one of the inputs.")
     if password:
         AesStream(password, bytes(16))        # stops here if it cannot work
+    if level == SMALLEST and not lzma:
+        raise TurboZipError("This Python was built without XZ, which the smallest "
+                            "setting needs. Choose another one.")
     os.makedirs(os.path.dirname(output), exist_ok=True)
     handle, partial = tempfile.mkstemp(".part", "." + os.path.basename(output)[:80],
                                        os.path.dirname(output))
@@ -983,7 +1055,7 @@ class Item:
             self.read_aes(info.extra)
         # Old passwords and rare compression methods go through Python's zipfile.
         self.legacy = bool(info.flag_bits & 1 and not self.aes
-                           or self.method not in (STORED, DEFLATED))
+                           or self.method not in (STORED, DEFLATED, XZ))
 
     def read_aes(self, extra):
         while len(extra) >= 4:
@@ -1056,7 +1128,8 @@ def unpack_entry(source, out, item, password=None):
         unpack_data(source, out, item, password)
     except PasswordError:
         raise
-    except (zlib.error, TurboZipError) as error:
+    except (zlib.error, lzma.LZMAError if lzma else zlib.error, EOFError,
+            TurboZipError) as error:
         raise TurboZipError(f"Damaged file in archive: {item.name} ({error})") from None
 
 
@@ -1087,6 +1160,9 @@ def unpack_data(source, out, item, password):
     if item.aes:
         aes = start_aes(source, item, password)
         csize -= item.aes + 12
+    if item.method == XZ:
+        unpack_xz(source, out, item, aes, csize)
+        return
     unpacker = zlib.decompressobj(-15) if item.method == DEFLATED else None
     left, produced, check = csize, 0, 0
     while left:
@@ -1120,6 +1196,39 @@ def unpack_data(source, out, item, password):
     if aes and not hmac.compare_digest(source.read(10), aes.code()):
         raise TurboZipError("authentication failed")
     if produced != size or item.crc is not None and check != item.crc:
+        raise TurboZipError("checksum mismatch")
+
+
+def unpack_xz(source, out, item, aes, left):
+    if not lzma:
+        raise TurboZipError("this Python was built without XZ")
+
+    def start():
+        return lzma.LZMADecompressor(lzma.FORMAT_XZ, memlimit=1 << 30)
+
+    unpacker, produced, check = start(), 0, 0
+    while left:
+        data = source.read(min(left, CHUNK))
+        if not data:
+            raise TurboZipError("unexpected end of archive")
+        left -= len(data)
+        if aes:
+            data = aes.decrypt(data)
+        while data or not (unpacker.eof or unpacker.needs_input):
+            if unpacker.eof:                  # others may write several streams
+                unpacker = start()
+            piece = unpacker.decompress(data, 4 * CHUNK)
+            data = unpacker.unused_data if unpacker.eof else b""
+            produced += len(piece)
+            if produced > item.size:
+                raise TurboZipError("larger than declared")
+            check = zlib.crc32(piece, check)
+            if out:
+                out.write(piece)
+    if aes and not hmac.compare_digest(source.read(10), aes.code()):
+        raise TurboZipError("authentication failed")
+    if not unpacker.eof or produced != item.size or (
+            item.crc is not None and check != item.crc):
         raise TurboZipError("checksum mismatch")
 
 
